@@ -59,6 +59,12 @@ March of the Wooden Soldiers races too. `--christmas always` or `never`
 overrides the calendar. Every carol is a public-domain melody arranged for
 the game (`asciiverse/carols/SOURCES.md`).
 
+The best lap and best race on each course are kept, with who set them, and
+shown on the course page. They live with your last racer, course, rivals and
+sound settings in `~/.local/state/sleighride/save` (macOS:
+`~/Library/Application Support/sleighride`, Windows:
+`%LocalAppData%\sleighride`); `SLEIGHRIDE_STATE` names another folder.
+
 Session log for bug reports: `RUST_LOG=sleighride=debug sleighride 2>sleighride.log`
 
 ## Credits

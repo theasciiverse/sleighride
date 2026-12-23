@@ -14,6 +14,7 @@ mod netplay;
 mod net;
 mod lan;
 mod roster;
+mod save;
 mod story;
 mod race;
 mod render;
@@ -151,7 +152,11 @@ fn main() -> io::Result<()> {
         _ => audio::christmas_season(),
     };
     log::info!("carols {christmas}");
-    let mut audio = audio::Audio::new(args.iter().any(|a| a == "--mute"), christmas);
+    let save = save::Save::load();
+    let mut audio = audio::Audio::new(args.iter().any(|a| a == "--mute") || !save.sound, christmas);
+    if !save.music {
+        audio.toggle_music();
+    }
     log::info!("audio available {} muted {}", audio.available(), audio.muted);
     let mut terminal = ratatui::init();
     let kitty = supports_keyboard_enhancement().unwrap_or(false);
@@ -162,7 +167,13 @@ fn main() -> io::Result<()> {
     log::info!("start kitty_keyboard={kitty}");
     let mut input = Input::new(kitty);
     input.open_pad();
-    let mut game = Game::new(start, course, pick, 1);
+    // where the player left off, unless the command line says otherwise
+    let given = |flag: &str| args.iter().any(|a| a == flag);
+    let course = if given("--course") { course } else { track::courses().iter().position(|c| c.0 == save.course).unwrap_or(course) };
+    let pick = if given("--as") { pick } else { roster::ROSTER.iter().position(|w| w.name == save.racer).unwrap_or(pick) };
+    let level = game::DIFFICULTY.iter().position(|d| d.0 == save.rivals).unwrap_or(1);
+    let mut game = Game::new(start, course, pick, level);
+    game.save = save;
     let name = args
         .iter()
         .position(|a| a == "--name")
@@ -226,6 +237,12 @@ fn run(terminal: &mut ratatui::DefaultTerminal, game: &mut Game, input: &mut Inp
                 _ => {}
             }
             log::info!("audio muted {} music {}", audio.muted, audio.music_on);
+            // only what was switched: --mute alone is for one run
+            match c {
+                input::Cmd::Mute => game.save.sound = !audio.muted,
+                _ => game.save.music = audio.music_on,
+            }
+            game.save.store();
         }
         for (sfx, volume) in std::mem::take(&mut game.sounds) {
             audio.play(sfx, volume);

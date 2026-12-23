@@ -14,9 +14,16 @@ pub struct Who {
 }
 
 impl Who {
-    /// The colour that marks this racer on the minimap and standings.
+    /// The colour that marks this racer on the minimap and standings: the
+    /// hat, unless that is too dark to read or taken by someone else.
     pub fn colour(&self) -> Rgb {
-        self.elf.hat
+        match self.name {
+            // her hat is nearly black: her silver hair
+            "Befana" => (176, 176, 186),
+            // his hat is Holly's red: Julbocken's straw
+            "Tomte" => (232, 146, 78),
+            _ => self.elf.hat,
+        }
     }
 }
 

@@ -133,6 +133,14 @@ Playable (2026-10-05): two courses, six racers, items, Santa.
   view tips with the road ahead (a horizon shear) so climbs and crests read;
   racers tilt with the slope and in flight
 - Everyone is a voxel model drawn at its true angle every frame
+- Records and settings (2026-12-23, `save.rs`): best lap and best race per
+  course with who set them, on the course page and the results card, "LAP
+  RECORD!" when one falls; the last racer, course, rivals, sound and music
+  come back next run. Plain text in the state folder (`SLEIGHRIDE_STATE`
+  overrides; tests never touch it); autopilot times never count
+- Small windows (2026-12-23): 80x24 is the smallest that shows everything.
+  The title page tells its tagline in fewer words the smaller the window
+  (`game::TAGLINES`), boxes drop their blank lines when too tall
 - 3-2-1-GO countdown with a rocket start, three laps, lap times, wrong-way,
   final-lap banners, pause, help, restart
 - Keyboard (exact holds under the kitty protocol, latched gas otherwise) and
@@ -201,6 +209,7 @@ Playable (2026-10-05): two courses, six racers, items, Santa.
 | `src/model.rs` | Voxel models built in code (sleigh, reindeer, snowmobile, toboggan, skis, plough with Santa, present), drawn with a depth buffer, lit from the camera side, outlined |
 | `src/render.rs` | Mode 7 ground and sky per course theme, everything in the world sorted far to near, sparks, mistletoe, hearts, tinsel, 3x5 pixel font, Braille minimap |
 | `src/game.rs` | Splash/title, HUD (item slot, place, standings, Santa bar), particles, results |
+| `src/save.rs` | Records and settings in the state folder |
 | `src/input.rs` | Keyboard and gamepad |
 
 World units are about half a metre; the sim steps at 60 Hz. Frozen Lake is

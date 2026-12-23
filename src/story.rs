@@ -163,18 +163,30 @@ pub fn caption_spots(w: usize, h: usize) -> [(i32, i32, i32); PANELS] {
 /// (`clear`: x0, x1, y0, y1 in pixels).
 pub fn sound_words(w: usize, h: usize, clear: &[(f32, f32, f32, f32)]) -> [(&'static str, f32, f32, f32, i32); PANELS] {
     let (wf, hf) = (w as f32, h as f32);
+    let hits = |x: f32, y: f32, r: f32, &(x0, x1, y0, y1): &(f32, f32, f32, f32)| ((x.clamp(x0, x1) - x) / r).hypot((y.clamp(y0, y1) - y) * 1.3 / r) <= 1.0;
     [("SNORE!", 0.30, 0.12), ("VROOOM!", 0.42, 0.88), ("HONK!!", 0.86, 0.3)].map(|(word, fx, fy)| {
         let mut scale = 2;
         while scale > 1 && crate::render::big_width(word, scale) as f32 > wf * 0.24 {
             scale -= 1;
         }
         let r = crate::render::big_width(word, scale) as f32 * 0.62 + 3.0 * scale as f32;
-        let (x, mut y) = (wf * fx, hf * fy);
-        for &(x0, x1, y0, y1) in clear {
-            let (nx, ny) = (x.clamp(x0, x1), y.clamp(y0, y1));
-            if ((nx - x) / r).hypot((ny - y) * 1.3 / r) <= 1.0 {
-                y = y.max(y1 + r / 1.3 + 1.0);
+        // the whole word on the page, even in a narrow window
+        let half = crate::render::big_width(word, scale) as f32 / 2.0 + 4.0;
+        let (mut x, mut y) = ((wf * fx).min(wf - half), hf * fy);
+        // a small step aside keeps SNORE! off Santa's face, and VROOOM! on
+        // the page
+        let aside = if word == "VROOOM!" { 1.0 } else { -1.0 };
+        if let Some(clear_x) = (0..=(wf * 0.06) as i32).map(|d| x + aside * d as f32).find(|&x| x >= half && !clear.iter().any(|b| hits(x, y, r, b))) {
+            x = clear_x;
+        }
+        for b in clear {
+            if hits(x, y, r, b) {
+                y = y.max(b.3 + r / 1.3 + 1.0);
             }
+        }
+        // and in a low one HONK!! goes over the blade, not the driver
+        if word == "HONK!!" && y > hf * 0.45 {
+            y = hf * 0.86;
         }
         (word, x, y, r, scale)
     })

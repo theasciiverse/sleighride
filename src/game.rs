@@ -13,6 +13,7 @@ use crate::model::{Model, Pose, FRAMES};
 use crate::race::{Item, Note, Race, COUNTDOWN, ITEMS, LAPS};
 use crate::render::{self, accent_style, big_text, big_text_at, big_width, panel_style, put_text, Camera, Canvas, Particle, Rgb, Scene};
 use crate::roster::{ROSTER, SANTA_COLOUR};
+use crate::save::{Kind, Save, Verdict};
 use crate::track::{courses, Surface};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -31,14 +32,21 @@ const CAPTIONS: [&str; crate::story::PANELS] = [
     "SANTA'S AWAKE. THE LEADER GETS A CLIP ROUND THE EAR!",
 ];
 
+/// Under the title, in the pixel lettering: the tagline and Santa's mood,
+/// told in fewer words the smaller the window. The first that fits is used.
+const TAGLINES: [(&str, &str); 5] = [
+    ("SECOND DAY OF CHRISTMAS. SANTA'S ASLEEP.|THE ELVES HAVE FOUND THE KEYS.", "HE IS NOT GOING TO BE HAPPY."),
+    ("SECOND DAY OF CHRISTMAS.|SANTA'S ASLEEP. THE ELVES|HAVE FOUND THE KEYS.", "HE IS NOT GOING|TO BE HAPPY."),
+    ("SECOND DAY OF CHRISTMAS.|SANTA'S ASLEEP.|THE ELVES HAVE THE KEYS.", "HE WON'T BE HAPPY."),
+    ("SANTA'S ASLEEP.|THE ELVES HAVE|THE KEYS.", ""),
+    ("", ""),
+];
+/// Rows the key hints take along the bottom of the title page.
+const TITLE_HINTS: i32 = 4;
+
 /// Difficulty: its name and the rivals' pace (a share of their top speed).
 /// The rivals drift perfectly, so at full pace they are a hard race; a
 /// little slower gives a person a fair one.
-/// Under the title, in the pixel lettering.
-const TAGLINE: &str = "SECOND DAY OF CHRISTMAS. SANTA'S ASLEEP.|THE ELVES HAVE FOUND THE KEYS.";
-const TAGLINE_NARROW: &str = "SECOND DAY OF CHRISTMAS.|SANTA'S ASLEEP. THE ELVES|HAVE FOUND THE KEYS.";
-const TAGLINE_NARROWEST: &str = "SECOND DAY OF|CHRISTMAS. SANTA'S|ASLEEP. THE ELVES|FOUND THE KEYS.";
-
 pub const DIFFICULTY: [(&str, f32); 3] = [("Easy", 0.93), ("Normal", 0.96), ("Hard", 1.0)];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -86,6 +94,10 @@ pub struct Game {
     /// Seconds on this screen.
     t: f32,
     seed: u32,
+    /// Records and settings, kept between runs.
+    pub save: Save,
+    /// This race set a new best lap, a new best race.
+    new_best: (bool, bool),
 }
 
 pub fn fmt_time(t: f32) -> String {
@@ -160,7 +172,7 @@ impl Game {
         race.rival_pace = DIFFICULTY[level].1;
         let cam = Camera::behind(&race.racers[pick].kart);
         let birds = crate::birds::Birds::new(&race.track);
-        let mut g = Game { phase, course, pick, level, link: None, story_seen: false, sounds: Vec::new(), audio_cmds: Vec::new(), last_count: 4, last_laps: 0, birds, race, cam, particles: Vec::new(), paused: false, help: false, exit: false, flash: None, t: 0.0, seed: seed | 1 };
+        let mut g = Game { phase, course, pick, level, link: None, story_seen: false, sounds: Vec::new(), audio_cmds: Vec::new(), last_count: 4, last_laps: 0, birds, race, cam, particles: Vec::new(), paused: false, help: false, exit: false, flash: None, t: 0.0, seed: seed | 1, save: Save::default(), new_best: (false, false) };
         if phase != Phase::Race {
             // start the attract race already under way
             for _ in 0..(8.0 / DT) as usize {
@@ -185,6 +197,9 @@ impl Game {
         };
         self.rebuild(p, course, self.pick, &humans, link);
         input.clear();
+        if p == Phase::Race {
+            self.remember();
+        }
     }
 
     /// A fresh game in phase `p`, keeping what lasts across screens.
@@ -192,11 +207,54 @@ impl Game {
         let seen = self.story_seen;
         let sounds = std::mem::take(&mut self.sounds);
         let audio_cmds = std::mem::take(&mut self.audio_cmds);
+        let save = std::mem::take(&mut self.save);
         *self = Game::build(p, course, pick, self.level, humans);
         self.story_seen = seen;
         self.sounds = sounds;
         self.audio_cmds = audio_cmds;
+        self.save = save;
         self.link = link;
+    }
+
+    /// Keep the racer, course and rivals for the next run.
+    fn remember(&mut self) {
+        let old = self.save.clone();
+        self.save.racer = ROSTER[self.pick].name.into();
+        self.save.course = courses()[self.course].0.into();
+        self.save.rivals = DIFFICULTY[self.level].0.into();
+        if self.save != old {
+            self.save.store();
+        }
+    }
+
+    /// Hold the player's latest lap, and the race once it is over, against
+    /// the records.
+    fn keep_times(&mut self, me: usize) {
+        if self.race.autopilot {
+            return;
+        }
+        let p = &self.race.racers[me];
+        let (lap, finished) = (p.lap_times.last().copied(), p.finished);
+        let (course, racer) = (self.race.track.name, ROSTER[p.who].name);
+        let mut kept = false;
+        if let Some(t) = lap {
+            let v = self.save.record(Kind::Lap, course, t, racer);
+            log::info!("lap {t:.2}: {v:?}");
+            kept |= v != Verdict::Slower;
+            if v == Verdict::Beaten {
+                self.new_best.0 = true;
+                self.flash = Some(("LAP RECORD!".into(), 1.6, (120, 240, 170)));
+            }
+        }
+        if let Some(t) = finished {
+            let v = self.save.record(Kind::Race, course, t, racer);
+            log::info!("race {t:.2}: {v:?}");
+            kept |= v != Verdict::Slower;
+            self.new_best.1 = v == Verdict::Beaten;
+        }
+        if kept {
+            self.save.store();
+        }
     }
 
     fn hosting(&self) -> bool {
@@ -540,7 +598,9 @@ impl Game {
                         self.sounds.push((Sfx::Fanfare, 0.8));
                     }
                 }
+                self.keep_times(me);
             }
+            let p = &self.race.racers[me];
             if p.roulette > 0.0 && ((p.roulette * 14.0).floor() != ((p.roulette + DT) * 14.0).floor()) {
                 self.sounds.push((Sfx::Tick, 0.8));
             }
@@ -739,36 +799,37 @@ impl Game {
         // the same pixel lettering
         dim(cv);
         let (w, h) = (cv.w as i32, cv.h as i32);
-        // the scale big_text will really use, and the block's height
-        let fit = |text: &str, mut scale: i32| {
-            while scale > 1 && text.split('|').any(|l| big_width(l, scale) + 4 > w) {
-                scale -= 1;
+        let wide = |text: &str, scale: i32| text.split('|').map(|l| big_width(l, scale)).max().unwrap_or(0);
+        let tall = |text: &str, scale: i32| if text.is_empty() { 0 } else { text.split('|').count() as i32 * 7 * scale };
+        let mut title = big + 1;
+        while title > 1 && wide(TITLE, title) + 2 > w {
+            title -= 1;
+        }
+        // the most words, then the largest letters, that fit between the
+        // title and the key hints
+        let room = h - TITLE_HINTS * 2 - 2 - tall(TITLE, title);
+        let gaps = |happy: &str| if happy.is_empty() { 3 } else { 5 };
+        let (tag, happy, small) = TAGLINES
+            .iter()
+            .flat_map(|&(tag, happy)| (1..=(big - 1).max(1)).rev().map(move |s| (tag, happy, s)))
+            .find(|&(tag, happy, s)| wide(tag, s).max(wide(happy, s)) + 4 <= w && tall(tag, s) + tall(happy, s) + gaps(happy) <= room)
+            .unwrap_or(("", "", 1));
+        // what is left over opens up the gaps and the space above
+        let mut spare = (room - tall(tag, small) - tall(happy, small) - gaps(happy)).max(0);
+        let mut take = |most: i32| {
+            let n = most.clamp(0, spare);
+            spare -= n;
+            n
+        };
+        let after_title = 3 + take(h / 10 - 3);
+        let after_tag = 2 + take(2);
+        let mut y = 2 + take(h * 16 / 100 - 2);
+        for (text, scale, colour, gap) in [(TITLE, title, (236, 60, 70), after_title), (tag, small, (214, 228, 255), after_tag), (happy, small, (250, 210, 70), 0)] {
+            for line in text.split('|').filter(|l| !l.is_empty()) {
+                big_text_at(cv, line, (w - big_width(line, scale)) / 2, y, scale, colour);
+                y += 7 * scale;
             }
-            (scale, text.split('|').count() as i32 * 7 * scale)
-        };
-        let small = (big - 1).max(1);
-        // narrow windows get the tagline on more, shorter lines
-        let fits = |t: &str| t.split('|').all(|l| big_width(l, 1) + 4 <= w);
-        let (tag, happy) = match () {
-            _ if fits(TAGLINE) => (TAGLINE, "HE IS NOT GOING TO BE HAPPY."),
-            _ if fits(TAGLINE_NARROW) => (TAGLINE_NARROW, "HE IS NOT GOING|TO BE HAPPY."),
-            _ => (TAGLINE_NARROWEST, "HE IS NOT GOING|TO BE HAPPY."),
-        };
-        // the tagline's two parts share one size; in the narrowest windows
-        // the title shrinks too, to leave room for the taller tagline
-        let small = fit(tag, small).0.min(fit(happy, small).0);
-        let narrowest = tag == TAGLINE_NARROWEST;
-        let title = if narrowest { 1 } else { big + 1 };
-        let blocks = [(TITLE, fit(TITLE, title).0, (236, 60, 70)), (tag, small, (214, 228, 255)), (happy, small, (250, 210, 70))];
-        let gaps = if narrowest { [3, 2, 0] } else { [(h / 10).max(4), 4, 0] };
-        let total: i32 = blocks.iter().zip(gaps).map(|((text, scale, _), gap)| fit(text, *scale).1 + gap).sum();
-        // stacked from about a sixth of the way down, but clear of the key
-        // hints along the bottom (four rows, eight pixels)
-        let mut y = (h * 16 / 100).min(h - 10 - total).max(2);
-        for ((text, scale, colour), gap) in blocks.into_iter().zip(gaps) {
-            let tall = fit(text, scale).1;
-            big_text(cv, text, y + tall / 2, scale, colour);
-            y += tall + gap;
+            y += gap;
         }
     }
 
@@ -788,7 +849,9 @@ impl Game {
         }
         big_text(cv, "CHOOSE YOUR COURSE", (cv.h as i32) / 9, big, (250, 210, 70));
         let name = courses()[self.course].0.to_uppercase();
-        big_text(cv, &name, cv.h as i32 * 72 / 100, big, (240, 244, 255));
+        // clear of the lines under it in low windows
+        let cy = (cv.h as i32 * 72 / 100).min(course_lines(cv.h as i32 / 2) * 2 - 4 * big - 1);
+        big_text(cv, &name, cy, big, (240, 244, 255));
     }
 
     fn draw_course_hud(&self, buf: &mut Buffer, area: Rect) {
@@ -797,10 +860,18 @@ impl Game {
         let centre = |buf: &mut Buffer, y: u16, text: &str, style: Style| put_text(buf, w.saturating_sub(text.chars().count() as u16) / 2, y, text, style);
         let c = &crate::course::all()[self.course.min(courses().len() - 1)];
         let (look, what) = (c.look, c.about);
-        let y = (h as f32 * 0.80) as u16;
+        let y = course_lines(h as i32).max(0) as u16;
         centre(buf, y, &format!(" {look} "), panel_style());
         centre(buf, y + 1, &format!(" {what} "), panel_style());
-        // which of the six: a dot each, the chosen one lit
+        let name = courses()[self.course].0;
+        let best = |kind: Kind| self.save.best(kind, name).map(|b| format!("{} {}", fmt_time(b.time), b.racer));
+        let records = match (best(Kind::Lap), best(Kind::Race)) {
+            (Some(lap), Some(race)) => format!(" Best lap {lap}    Best race {race} "),
+            (Some(lap), None) => format!(" Best lap {lap} "),
+            _ => " No times set here yet ".to_string(),
+        };
+        centre(buf, y + 2, &records, accent_style());
+        // which course: a dot each, the chosen one lit
         let dots: String = (0..n).map(|k| if k == self.course { "● " } else { "○ " }).collect();
         centre(buf, y + 3, &format!("<  {}{} of {n}  >", dots, self.course + 1), accent_style());
         centre(buf, y + 4, &format!("Rivals:  {}  (Up/Down)", DIFFICULTY[self.level].0), panel_style());
@@ -861,13 +932,14 @@ impl Game {
 
     fn draw_title_hud(&self, buf: &mut Buffer, area: Rect, input: &Input) {
         self.draw_net_status(buf, area, 1);
-        let y1 = area.height.saturating_sub(4);
+        let y1 = area.height.saturating_sub(TITLE_HINTS as u16 - 1);
         let level = format!("Rivals:  {}  (Up/Down)", DIFFICULTY[self.level].0);
         put_text(buf, area.width.saturating_sub(level.len() as u16) / 2, y1.saturating_sub(1), &level, panel_style());
-        let keys = "Enter or Space: choose racer    F1 or H: help    Esc: quit";
+        let keys = "Enter: choose racer    F1 or H: help    Esc: quit";
         put_text(buf, area.width.saturating_sub(keys.len() as u16) / 2, y1 + 1, keys, panel_style());
         if !input.exact {
-            let l = "(no kitty keyboard here: Up starts the gas, Down stops it, Space toggles drift)";
+            let l = "In this terminal: Up starts the gas, Down stops it, Space starts and ends a drift";
+            let l = if l.len() > area.width as usize { "Up: gas on    Down: gas off    Space: drift on, off" } else { l };
             put_text(buf, area.width.saturating_sub(l.len() as u16) / 2, y1 + 2, l, panel_style());
         }
     }
@@ -879,7 +951,8 @@ impl Game {
         let p = &r.racers[me];
         if r.counting_down() {
             let n = (COUNTDOWN - r.clock).ceil() as i32;
-            big_text(cv, &n.to_string(), ch * 2 / 5, big * 2, (255, 210, 80));
+            // below the item slot, however low the window
+            big_text(cv, &n.to_string(), (ch * 2 / 5).max(item_box_px(cv.h) + 5 + 9 * big), big * 2, (255, 210, 80));
         } else if r.time() < 0.8 {
             big_text(cv, "GO!", ch * 2 / 5, big * 2, (90, 230, 120));
         } else if p.finished.is_some() {
@@ -1007,8 +1080,17 @@ impl Game {
                 }
                 lines.push(String::new());
                 for (i, t) in p.lap_times.iter().enumerate() {
-                    let mark = if Some(*t) == r.best_lap(me) { "  best" } else { "" };
+                    let mark = match Some(*t) == r.best_lap(me) {
+                        true if self.new_best.0 => "  NEW RECORD!",
+                        true => "  best",
+                        false => "",
+                    };
                     lines.push(format!("Lap {}   {}{mark}", i + 1, fmt_time(*t)));
+                }
+                if self.new_best.1 {
+                    lines.push(format!("Race    {}  NEW RECORD!", fmt_time(total)));
+                } else if let Some(b) = self.save.best(Kind::Race, r.track.name).filter(|b| b.time < total) {
+                    lines.push(format!("Record  {} by {}", fmt_time(b.time), b.racer));
                 }
                 lines.push(String::new());
                 lines.push(match p.caught {
@@ -1190,6 +1272,12 @@ fn santa_says(place: u8, caught: u8) -> &'static str {
     }
 }
 
+/// The first row of the lines under a course's name: six rows end at the
+/// bottom of the window.
+fn course_lines(rows: i32) -> i32 {
+    (rows * 4 / 5).min(rows - 6)
+}
+
 fn item_box_px(canvas_h: usize) -> i32 {
     ((canvas_h as f32) * 0.13).clamp(10.0, 40.0) as i32
 }
@@ -1259,7 +1347,11 @@ fn icon(cv: &mut Canvas, item: Item, cx: i32, cy: i32, s: i32) {
     }
 }
 
+/// A box of text in the middle of the screen, its first line the heading.
+/// Where it is too tall for the window, the blank lines go.
 fn draw_box(buf: &mut Buffer, area: Rect, lines: &[&str]) {
+    let tight: Vec<&str> = lines.iter().copied().filter(|l| !l.is_empty()).collect();
+    let lines = if lines.len() + 2 > area.height as usize { &tight[..] } else { lines };
     let w = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as u16 + 6;
     let h = lines.len() as u16 + 2;
     let x0 = area.width.saturating_sub(w) / 2;
@@ -1311,12 +1403,14 @@ mod tests {
     #[test]
     fn comic_captions_stay_clear_of_the_sound_words() {
         let mut bad = Vec::new();
-        for (cols, rows) in [(100, 32), (120, 36), (160, 48), (200, 50), (240, 60), (300, 70)] {
+        for (cols, rows) in [(80, 24), (100, 30), (100, 32), (120, 36), (160, 48), (200, 50), (240, 60), (300, 70)] {
             let boxes = super::caption_boxes(cols, rows);
             let words = crate::story::sound_words(cols, rows * 2, &boxes);
             for (k, &(bx0, bx1, by0, by1)) in boxes.iter().enumerate() {
                 assert!(bx1 <= cols as f32, "{cols}x{rows}: caption {k} runs off the page");
-                for &(word, cx, cy, r, _) in &words {
+                for &(word, cx, cy, r, scale) in &words {
+                    let half = crate::render::big_width(word, scale) as f32 / 2.0;
+                    assert!(cx - half >= 0.0 && cx + half <= cols as f32, "{cols}x{rows}: {word} runs off the page");
                     let (nx, ny) = (cx.clamp(bx0, bx1), cy.clamp(by0, by1));
                     let d = ((nx - cx) / r).hypot((ny - cy) * 1.3 / r);
                     if d <= 1.0 || cy > (rows * 2) as f32 {
@@ -1333,10 +1427,14 @@ mod tests {
     use ratatui::Terminal;
 
     fn screen_text(g: &Game, input: &Input) -> String {
-        let mut term = Terminal::new(TestBackend::new(140, 44)).unwrap();
+        screen_text_at(g, input, 140, 44)
+    }
+
+    fn screen_text_at(g: &Game, input: &Input, cols: u16, rows: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(cols, rows)).unwrap();
         term.draw(|f| g.draw(f, input)).unwrap();
         let buf = term.backend().buffer().clone();
-        buf.content().iter().map(|c| c.symbol().to_string()).collect::<Vec<_>>().chunks(140).map(|r| r.concat()).collect::<Vec<_>>().join("\n")
+        buf.content().iter().map(|c| c.symbol().to_string()).collect::<Vec<_>>().chunks(cols as usize).map(|r| r.concat()).collect::<Vec<_>>().join("\n")
     }
 
     #[test]
@@ -1465,4 +1563,44 @@ mod tests {
         assert!(!screen_text(&g, &input).contains("Crevasses"));
     }
 
+    #[test]
+    fn a_small_window_shows_all_of_the_help_the_course_page_and_the_results() {
+        let input = Input::new(false);
+        let mut g = Game::new(Phase::Course, 0, 0, 1);
+        let text = screen_text_at(&g, &input, 80, 24);
+        for part in ["The one to learn on", "No times set here yet", "1 of 10", "Rivals:  Normal", "Enter: race"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        g.help = true;
+        let text = screen_text_at(&g, &input, 80, 24);
+        assert!(text.contains("HELP") && text.contains("F8 sound"), "{text}");
+        let mut g = Game::new(Phase::Race, 0, 0, 1);
+        while !g.player_done() && g.race.clock < 500.0 {
+            g.run_auto(DT);
+        }
+        g.run_auto(2.0);
+        g.new_best = (true, true);
+        let text = screen_text_at(&g, &input, 80, 24);
+        assert!(text.contains("FINISHED") && text.contains("Enter: next course"), "{text}");
+        assert_eq!(text.matches("NEW RECORD!").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn times_are_held_against_the_records_but_never_the_autopilots() {
+        let mut g = Game::new(Phase::Race, 0, 0, 1);
+        g.race.racers[0].lap_times = vec![50.0];
+        g.keep_times(0);
+        let lap = |g: &Game| g.save.best(Kind::Lap, "Frozen Lake").map(|b| b.time);
+        assert_eq!((lap(&g), g.new_best.0, g.flash.is_some()), (Some(50.0), false, false), "a first time is no record broken");
+        g.race.racers[0].lap_times.push(48.0);
+        g.keep_times(0);
+        assert_eq!((lap(&g), g.new_best.0, g.flash.is_some()), (Some(48.0), true, true));
+        g.race.autopilot = true;
+        g.race.racers[0].lap_times.push(40.0);
+        g.keep_times(0);
+        assert_eq!(lap(&g), Some(48.0));
+        // the records outlive a change of screen, and show on the course page
+        g.switch(Phase::Course, 0, &mut Input::new(true));
+        assert!(screen_text(&g, &Input::new(true)).contains("Best lap 0:48.00 Bob"));
+    }
 }
