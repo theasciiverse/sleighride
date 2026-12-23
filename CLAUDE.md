@@ -143,7 +143,18 @@ Playable (2026-10-05): two courses, six racers, items, Santa.
   and Santa's verdict after the last (`Phase::Standings`). The best place per
   cup and rivals setting is saved and shown as a trophy. A cup race can be
   restarted until it is finished, not after. A new course must go in exactly
-  one cup (tested). Network races are single races
+  one cup (tested).
+- Racing together (2026-12-23): from the title (Left/Right: alone or
+  together) to the network page (`Phase::Net`: host, or join a race found on
+  the network); `--host` and `--join` go straight there. Cups work over the
+  network: the lobby (`proto::Lobby`, protocol 2) carries the run, guests
+  follow the host's screens (`Game::heard_lobby`) and keep their own trophies
+  and records. Racers are locked during a cup; someone back under the same
+  name gets their racer again, a newcomer between races takes over a
+  computer racer and its points. The host waits up to 30 s for people still
+  racing (`PATIENCE`). Nothing pauses a network race: Esc asks, help just
+  covers the screen. Test by hand on a real network connection:
+  `cargo test --release -- --ignored a_host_and_a_guest` (a whole cup, 7 s)
 - First-race hints (2026-12-23, `Game::hint`): one line at a time (rocket
   start, gas, deep snow, item, drift, Santa) until the player has finished
   one race, then never again

@@ -2,19 +2,21 @@
 //!
 //! The host runs the only race. Each guest sends its controls every step
 //! and its racer choice when it changes; the host sends the lobby (course,
-//! difficulty, who is in and on what) every half second, and while racing
+//! difficulty, who is in and on what, a cup's points) every half second, and while racing
 //! the whole race as it stands every step (`race::Snap`), events included,
 //! so guests hear and draw the same things.
 //!
 //! Encoding is postcard (serde) inside u32-length-prefixed frames, as in
 //! Tetrix and Panzer.
 
+use crate::cup::{Run, CUPS};
 use crate::kart::Controls;
 use crate::race::Snap;
+use crate::roster::ROSTER;
 use serde::{Deserialize, Serialize};
 
 /// Bumped on any incompatible change; the host rejects mismatched guests.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Who is in: (seat id, name, racer). Seat 0 is the host.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -25,6 +27,22 @@ pub struct Lobby {
     /// Bumped every time a race starts, so guests rebuild theirs.
     pub race_no: u32,
     pub racing: bool,
+    /// The cup being raced, with its points so far.
+    pub run: Option<Run>,
+    /// Between a cup's races, or after the last: the standings are up.
+    pub standings: bool,
+    /// The cup the host is looking at on the cup page.
+    pub cup: Option<usize>,
+}
+
+impl Lobby {
+    /// Every number in it points at something that exists here.
+    pub fn sane(&self) -> bool {
+        self.course < crate::course::all().len()
+            && self.level < crate::game::DIFFICULTY.len()
+            && self.players.iter().all(|p| p.2 < ROSTER.len())
+            && self.run.iter().map(|r| r.cup).chain(self.cup).all(|c| c < CUPS.len())
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -73,7 +91,10 @@ mod tests {
 
     #[test]
     fn messages_round_trip_and_frames_stay_small() {
-        let lobby = Lobby { course: 2, level: 1, players: vec![(0, "dåvid".into(), 0), (3, "guest".into(), 4)], race_no: 7, racing: true };
+        let lobby = Lobby { course: 2, level: 1, players: vec![(0, "dåvid".into(), 0), (3, "guest".into(), 4)], race_no: 7, racing: true, run: Some(Run::new(1)), standings: false, cup: None };
+        assert!(lobby.sane());
+        assert!(!Lobby { run: Some(Run::new(9)), ..lobby.clone() }.sane());
+        assert!(!Lobby { course: 99, ..lobby.clone() }.sane());
         match decode(&encode(&Msg::Lobby(lobby.clone()))) {
             Some(Msg::Lobby(l)) => assert_eq!(l, lobby),
             other => panic!("decoded {other:?}"),

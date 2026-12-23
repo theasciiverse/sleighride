@@ -35,8 +35,15 @@ av play sleighride
 
 To build it yourself: `cargo run --release`.
 
-Up to eight players on the local network: one runs `--host`, the others
-`--join`.
+### Together
+
+Up to eight players on the same network. On the title page, Left or Right
+switches from playing alone to together; then one hosts and the others pick
+that race from the list. The host chooses a cup or a single course, everyone
+chooses a racer, and the computer drives the rest. Leave and come back
+between races under the same name and your racer and its points are waiting.
+From the command line: `--host`, `--join`, and `--name NAME` for what the
+others call you.
 
 ## Keys
 

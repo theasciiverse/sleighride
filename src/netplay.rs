@@ -2,8 +2,8 @@
 //! addresses to type) or across the internet (by the host's iroh id).
 //!
 //! The host runs the only race. Up to seven guests each take one of the eight
-//! racers from the AI: they choose their racer, the host chooses the course
-//! and difficulty and starts. Guests send their controls every step; the
+//! racers from the AI: they choose their racer, the host chooses a cup or
+//! a course, and the difficulty, and starts. Guests send their controls every step; the
 //! host sends the whole race back every step. A guest who leaves mid-race
 //! hands their racer back to the AI.
 
@@ -31,6 +31,9 @@ pub struct Host {
     pub race_no: u32,
     lobby_t: f32,
     pub status: String,
+    /// Who left, and on what: back in under the same name, they get their
+    /// racer again (and its points in a cup) if nobody has taken it.
+    left: Vec<(String, usize)>,
 }
 
 pub struct Guest {
@@ -49,7 +52,6 @@ pub struct Browse {
     listener: Option<lan::Listener>,
     pub found: Vec<lan::Found>,
     pub status: String,
-    pub name: String,
 }
 
 pub enum Link {
@@ -60,23 +62,35 @@ pub enum Link {
 
 impl Link {
     pub fn host(name: String) -> Link {
-        Link::Host(Host { net: Net::host(name.clone()), name, id: None, seats: Vec::new(), race_no: 0, lobby_t: 0.0, status: "starting...".into() })
+        Link::Host(Host { net: Net::host(name.clone()), name, id: None, seats: Vec::new(), race_no: 0, lobby_t: 0.0, status: "starting...".into(), left: Vec::new() })
     }
 
     pub fn join(addr: iroh::EndpointAddr, name: String) -> Link {
         Link::Guest(Guest { net: Net::join(addr, name), status: "connecting...".into(), lobby: None, seat: None, race_no: 0, ping_t: 0.0, gone: false })
     }
 
-    pub fn browse(name: String) -> Link {
+    pub fn browse() -> Link {
         let (listener, status) = match lan::Listener::start(lan::PORT) {
             Ok(l) => (Some(l), "looking for races on the local network...".to_string()),
             Err(e) => (None, format!("can't listen on the local network: {e}")),
         };
-        Link::Browse(Browse { listener, found: Vec::new(), status, name })
+        Link::Browse(Browse { listener, found: Vec::new(), status })
     }
 }
 
+/// A player's name as others see it: short, and nothing but text.
+pub fn clean(name: &str) -> String {
+    let n: String = name.chars().filter(|c| !c.is_control()).take(12).collect();
+    let n = n.trim();
+    if n.is_empty() { "elf".into() } else { n.into() }
+}
+
 impl Host {
+    /// Send the lobby at the next chance rather than in half a second.
+    pub fn hurry(&mut self) {
+        self.lobby_t = 1.0;
+    }
+
     /// Racers driven by people this race: the host's first, then the seats.
     /// A seat whose pick is taken gets the first free racer.
     pub fn humans(&mut self, own: usize) -> Vec<usize> {
@@ -97,14 +111,16 @@ impl Host {
         v
     }
 
+    /// Who is in; the caller fills in where a cup stands.
     pub fn lobby(&self, course: usize, level: usize, own: usize, racing: bool) -> Lobby {
         let mut players = vec![(0, self.name.clone(), own)];
         players.extend(self.seats.iter().map(|s| (s.client, s.name.clone(), s.pick)));
-        Lobby { course, level, players, race_no: self.race_no, racing }
+        Lobby { course, level, players, race_no: self.race_no, racing, run: None, standings: false, cup: None }
     }
 
-    /// Network events; returns seats that left (their racers go back to the AI).
-    pub fn poll(&mut self, own: usize, racing: bool) -> Vec<usize> {
+    /// Network events; returns seats that left (their racers go back to the
+    /// AI). `locked`: a cup is on, so everyone keeps their racer.
+    pub fn poll(&mut self, own: usize, racing: bool, locked: bool) -> Vec<usize> {
         let mut left = Vec::new();
         while let Some(e) = self.net.poll() {
             if !matches!(e, Evt::ClientMsg { msg: Msg::Input(_) | Msg::Ping, .. }) {
@@ -124,7 +140,9 @@ impl Host {
                     }
                     let mut taken: Vec<usize> = vec![own];
                     taken.extend(self.seats.iter().map(|s| s.pick));
-                    let pick = (0..ROSTER.len()).find(|w| !taken.contains(w)).unwrap_or(0);
+                    let name = clean(&name);
+                    let before = self.left.iter().position(|l| l.0 == name).map(|i| self.left.remove(i).1);
+                    let pick = before.into_iter().chain(0..ROSTER.len()).find(|w| !taken.contains(w)).unwrap_or(0);
                     self.net.send(net::Cmd::SendTo(client, Msg::Welcome { seat: client }));
                     self.seats.push(Seat { client, name, pick, input: Controls::default() });
                     self.lobby_t = 1.0;
@@ -138,7 +156,7 @@ impl Host {
                             seat.input = c;
                             seat.input.item |= item;
                         }
-                        Msg::Pick(p) if !racing && p < ROSTER.len() => {
+                        Msg::Pick(p) if !racing && !locked && p < ROSTER.len() => {
                             seat.pick = p;
                             self.lobby_t = 1.0;
                         }
@@ -147,7 +165,10 @@ impl Host {
                 }
                 Evt::ClientLeft { client } => {
                     if let Some(i) = self.seats.iter().position(|s| s.client == client) {
-                        left.push(self.seats.remove(i).pick);
+                        let s = self.seats.remove(i);
+                        left.push(s.pick);
+                        self.left.retain(|l| l.0 != s.name);
+                        self.left.push((s.name, s.pick));
                         self.lobby_t = 1.0;
                     }
                 }
@@ -199,6 +220,8 @@ impl Guest {
                     self.status = why;
                     self.gone = true;
                 }
+                // turned away: the reason given stands
+                Evt::Disconnected if self.gone => {}
                 Evt::Disconnected => {
                     self.status = "the host has gone".into();
                     self.gone = true;
@@ -208,6 +231,7 @@ impl Guest {
                     self.status = reason;
                     self.gone = true;
                 }
+                Evt::HostMsg(Msg::Lobby(l)) if !l.sane() => log::warn!("a lobby that makes no sense: {l:?}"),
                 Evt::HostMsg(Msg::Lobby(l)) => {
                     self.lobby = Some(l.clone());
                     out.push(Heard::Lobby(l));
@@ -246,6 +270,9 @@ impl Browse {
     pub fn refresh(&mut self) {
         if let Some(l) = &self.listener {
             self.found = l.hosts();
+            for f in &mut self.found {
+                f.beacon.name = clean(&f.beacon.name);
+            }
         }
     }
 }

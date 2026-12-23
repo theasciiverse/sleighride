@@ -182,21 +182,22 @@ fn main() -> io::Result<()> {
         .iter()
         .position(|a| a == "--name")
         .and_then(|i| args.get(i + 1).cloned())
-        .or_else(|| std::env::var("USER").ok())
+        .or_else(|| std::env::var("USER").or_else(|_| std::env::var("USERNAME")).ok())
         .unwrap_or_else(|| "elf".into());
+    game.name = netplay::clean(&name);
     if args.iter().any(|a| a == "--host") {
-        game.link = Some(Box::new(netplay::Link::host(name)));
+        game.host();
     } else if let Some(i) = args.iter().position(|a| a == "--join") {
         match args.get(i + 1).filter(|v| !v.starts_with("--")) {
             Some(id) => match id.parse::<iroh::EndpointId>() {
-                Ok(id) => game.link = Some(Box::new(netplay::Link::join(iroh::EndpointAddr::new(id), name))),
+                Ok(id) => game.join(iroh::EndpointAddr::new(id)),
                 Err(e) => {
                     ratatui::restore();
                     eprintln!("not an iroh id: {id}: {e}");
                     std::process::exit(2);
                 }
             },
-            None => game.link = Some(Box::new(netplay::Link::browse(name))),
+            None => game.browse(None),
         }
     }
     let result = run(&mut terminal, &mut game, &mut input, &mut audio);

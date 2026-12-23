@@ -57,6 +57,8 @@ pub enum Phase {
     Story,
     /// Choose your racer.
     Select,
+    /// Racing together: host a race, or join one found on the network.
+    Net,
     /// Choosing a cup, or a single race.
     Cup,
     /// The points between a cup's races, and the podium after the last.
@@ -110,7 +112,19 @@ pub struct Game {
     /// The course last picked for a single race.
     single: usize,
     coach: Coach,
+    /// What others call the player in network races.
+    pub name: String,
+    /// The title page's choice: alone, or together over the network.
+    together: bool,
+    /// The network page: the line picked (0 hosts), and word of what went
+    /// wrong.
+    net_row: usize,
+    notice: Option<String>,
 }
+
+/// How long a host waits for others to finish before Enter goes on without
+/// them, in seconds.
+const PATIENCE: f32 = 30.0;
 
 /// What a newcomer has done so far this race, for the hints.
 #[derive(Default)]
@@ -195,7 +209,7 @@ impl Game {
         race.rival_pace = DIFFICULTY[level].1;
         let cam = Camera::behind(&race.racers[pick].kart);
         let birds = crate::birds::Birds::new(&race.track);
-        let mut g = Game { phase, course, pick, level, link: None, story_seen: false, sounds: Vec::new(), audio_cmds: Vec::new(), last_count: 4, last_laps: 0, birds, race, cam, particles: Vec::new(), paused: false, help: false, exit: false, flash: None, t: 0.0, seed: seed | 1, save: Save::default(), new_best: (false, false), run: None, cup_pick: 0, single: course, coach: Coach::default() };
+        let mut g = Game { phase, course, pick, level, link: None, story_seen: false, sounds: Vec::new(), audio_cmds: Vec::new(), last_count: 4, last_laps: 0, birds, race, cam, particles: Vec::new(), paused: false, help: false, exit: false, flash: None, t: 0.0, seed: seed | 1, save: Save::default(), new_best: (false, false), run: None, cup_pick: 0, single: course, coach: Coach::default(), name: "elf".into(), together: false, net_row: 0, notice: None };
         if phase != Phase::Race {
             // start the attract race already under way
             for _ in 0..(8.0 / DT) as usize {
@@ -219,6 +233,7 @@ impl Game {
             Some(Link::Host(h)) => {
                 if p == Phase::Race {
                     h.race_no += 1;
+                    h.hurry();
                 }
                 h.humans(self.pick)
             }
@@ -238,12 +253,14 @@ impl Game {
         let audio_cmds = std::mem::take(&mut self.audio_cmds);
         let save = std::mem::take(&mut self.save);
         let (run, cup_pick, single) = (self.run.take(), self.cup_pick, self.single);
+        let (name, together) = (std::mem::take(&mut self.name), self.together);
         *self = Game::build(p, course, pick, self.level, humans);
         self.story_seen = seen;
         self.sounds = sounds;
         self.audio_cmds = audio_cmds;
         self.save = save;
         (self.run, self.cup_pick, self.single) = (run, cup_pick, single);
+        (self.name, self.together) = (name, together);
         self.link = link;
     }
 
@@ -271,6 +288,13 @@ impl Game {
         let Some(run) = &mut self.run else { return };
         run.score(self.race.racers.iter().map(|r| (r.who, r.place)));
         log::info!("{} after {} races: {:?}", run.cup().name, run.done, run.points);
+        self.show_standings();
+    }
+
+    /// The standings are in: show them, and after the last race keep the
+    /// place.
+    fn show_standings(&mut self) {
+        let Some(run) = &self.run else { return };
         let (over, name, place) = (run.over(), run.cup().name, run.place_of(self.pick));
         if over {
             self.save.cup_done(name, DIFFICULTY[self.level].0, place);
@@ -278,6 +302,9 @@ impl Game {
             self.sounds.push((if place <= 3 { Sfx::Fanfare } else { Sfx::Finish }, 1.0));
         }
         self.screen(Phase::Standings);
+        if let Some(Link::Host(h)) = self.link.as_deref_mut() {
+            h.hurry();
+        }
     }
 
     /// Hold the player's latest lap, and the race once it is over, against
@@ -350,7 +377,7 @@ impl Game {
             // a guest picks a racer; the host decides the rest
             if guesting {
                 match (self.phase, c) {
-                    (Phase::Title, Cmd::Up | Cmd::Down) | (Phase::Select, Cmd::Confirm) | (Phase::Course, _) | (Phase::Race, Cmd::Pause | Cmd::Restart | Cmd::Back | Cmd::Confirm) => continue,
+                    (Phase::Select | Phase::Standings, Cmd::Confirm) => continue,
                     _ => {}
                 }
             }
@@ -365,24 +392,37 @@ impl Game {
                 (_, Cmd::Exit) => self.exit = true,
                 (_, Cmd::Help) => self.help = !self.help,
                 (_, Cmd::Back) | (_, Cmd::Confirm) if self.help => self.help = false,
+                (Phase::Title, Cmd::Left | Cmd::Right) => self.together = !self.together,
+                (Phase::Net, Cmd::Back) => {
+                    // from a call in progress back to the list, then the title
+                    if self.guesting() {
+                        return self.browse(None);
+                    }
+                    self.link = None;
+                    self.screen(Phase::Title);
+                }
+                (Phase::Net, Cmd::Up) => self.net_row = self.net_row.saturating_sub(1),
+                (Phase::Net, Cmd::Down) => self.net_row += 1,
+                (Phase::Net, Cmd::Confirm) => {
+                    let Some(Link::Browse(b)) = self.link.as_deref() else { continue };
+                    match self.net_row.checked_sub(1).and_then(|i| b.found.get(i)).map(|f| f.addr()) {
+                        Some(addr) => self.join(addr),
+                        None => self.host(),
+                    }
+                    return;
+                }
                 (Phase::Title, Cmd::Confirm) if !self.story_seen => self.screen(Phase::Story),
-                (Phase::Title, Cmd::Confirm) => self.screen(Phase::Select),
+                (Phase::Title, Cmd::Confirm) => return self.after_story(),
                 (Phase::Story, Cmd::Confirm) => {
                     if !crate::story::comic_done(self.t) {
                         // show the whole page at once
                         self.t = 30.0;
                     } else {
-                        self.story_seen = true;
-                        self.screen(Phase::Select);
+                        return self.after_story();
                     }
                 }
-                (Phase::Story, Cmd::Back) => {
-                    self.story_seen = true;
-                    self.screen(Phase::Select);
-                }
+                (Phase::Story, Cmd::Back) => return self.after_story(),
                 (Phase::Title, Cmd::Back) => self.exit = true,
-                // network races are single races: the host picks each course
-                (Phase::Select, Cmd::Confirm) if self.link.is_some() => return self.switch(Phase::Course, self.single, input),
                 (Phase::Select, Cmd::Confirm) => return self.cup_page(self.cup_pick, input),
                 (Phase::Cup, Cmd::Left) => return self.cup_page(self.cup_pick + CUPS.len(), input),
                 (Phase::Cup, Cmd::Right) => return self.cup_page(self.cup_pick + 1, input),
@@ -398,28 +438,32 @@ impl Game {
                     Some(next) => return self.switch(Phase::Race, next, input),
                     None => return self.cup_page(self.cup_pick, input),
                 },
+                (Phase::Standings, Cmd::Back) if guesting => return self.leave(None),
+                (Phase::Standings, Cmd::Back) if hosting => return self.cup_page(self.cup_pick, input),
                 (Phase::Standings, Cmd::Back) => return self.switch(Phase::Title, self.course, input),
                 (Phase::Course, Cmd::Confirm) => return self.switch(Phase::Race, self.course, input),
-                (Phase::Course, Cmd::Back) if self.link.is_some() => self.screen(Phase::Select),
                 (Phase::Course, Cmd::Back) => return self.cup_page(CUPS.len(), input),
                 (Phase::Course, Cmd::Left) => return self.switch(Phase::Course, (self.course + n - 1) % n, input),
                 (Phase::Course, Cmd::Right) => return self.switch(Phase::Course, (self.course + 1) % n, input),
                 (Phase::Course | Phase::Cup | Phase::Title, Cmd::Up) => self.level = (self.level + 1).min(DIFFICULTY.len() - 1),
                 (Phase::Course | Phase::Cup | Phase::Title, Cmd::Down) => self.level = self.level.saturating_sub(1),
+                (Phase::Select, Cmd::Back) if hosting || guesting => return self.leave(None),
                 (Phase::Select, Cmd::Back) => self.screen(Phase::Title),
                 (Phase::Select, Cmd::Left) => {
-                    self.pick = (self.pick + ROSTER.len() - 1) % ROSTER.len();
-                    self.send_pick();
+                    self.choose(ROSTER.len() - 1);
                 }
                 (Phase::Select, Cmd::Right) => {
-                    self.pick = (self.pick + 1) % ROSTER.len();
-                    self.send_pick();
+                    self.choose(1);
                 }
                 (Phase::Race, Cmd::Pause) => self.paused = !self.paused,
+                // a host keeps the others, back on the cup page
+                (Phase::Race, Cmd::Back) if hosting && (self.paused || self.player_done()) => return self.cup_page(self.cup_pick, input),
                 (Phase::Race, Cmd::Back) if self.paused => return self.switch(Phase::Title, self.course, input),
                 // after the finish Esc is the title, as the results card says
                 (Phase::Race, Cmd::Back) if self.player_done() => return self.switch(Phase::Title, self.course, input),
                 (Phase::Race, Cmd::Back) => self.paused = true,
+                // others are still on the course
+                (Phase::Race, Cmd::Confirm | Cmd::Restart) if self.player_done() && self.waiting().is_some() => {}
                 // a cup race counts once it is run
                 (Phase::Race, Cmd::Restart) if self.run.is_some() && self.player_done() => {}
                 (Phase::Race, Cmd::Restart) => return self.switch(Phase::Race, self.course, input),
@@ -436,140 +480,256 @@ impl Game {
                 _ => {}
             }
         }
-        if self.paused || self.help && self.phase == Phase::Race {
+        // a network race waits for nobody
+        if (self.paused || self.help && self.phase == Phase::Race) && !self.hosting() {
             return;
         }
         let c = if self.phase == Phase::Race { input.controls(Instant::now()) } else { Controls::default() };
         if self.phase == Phase::Race && self.hosting() {
-            let (pick, course, level) = (self.pick, self.course, self.level);
+            let pick = self.pick;
             let inputs = match self.link.as_deref() {
                 Some(Link::Host(h)) => h.inputs((pick, c)),
                 _ => vec![(pick, c)],
             };
             self.step_with(&inputs);
             let snap = self.race.snapshot();
-            if let Some(Link::Host(h)) = self.link.as_deref_mut() {
-                h.used_inputs();
-                h.send_frame(snap);
-                let lobby = h.lobby(course, level, pick, true);
-                h.send_lobby(DT, lobby);
+            if let Some(mut link) = self.link.take() {
+                if let Link::Host(h) = link.as_mut() {
+                    h.used_inputs();
+                    h.send_frame(snap);
+                    let lobby = self.lobby(h);
+                    h.send_lobby(DT, lobby);
+                }
+                self.link = Some(link);
             }
         } else {
             self.step_race(c);
         }
     }
 
-    fn send_pick(&mut self) {
-        let pick = self.pick;
-        if let Some(Link::Guest(g)) = self.link.as_deref_mut() {
-            g.send_pick(pick);
+    /// From the story, or the title once it has been seen: on to the racers,
+    /// or to the network page.
+    fn after_story(&mut self) {
+        self.story_seen = true;
+        if self.together {
+            self.browse(None);
+        } else {
+            self.screen(Phase::Select);
         }
+    }
+
+    /// Open a race for others to join, and go and choose a racer.
+    pub fn host(&mut self) {
+        self.link = Some(Box::new(Link::host(self.name.clone())));
+        self.notice = None;
+        self.screen(Phase::Select);
+    }
+
+    /// Dial a host; the page waits until it answers.
+    pub fn join(&mut self, addr: iroh::EndpointAddr) {
+        self.link = Some(Box::new(Link::join(addr, self.name.clone())));
+        self.notice = None;
+        self.screen(Phase::Net);
+    }
+
+    /// The network page, looking for races, with word of why we are back.
+    pub fn browse(&mut self, notice: Option<String>) {
+        self.link = Some(Box::new(Link::browse()));
+        self.notice = notice;
+        self.net_row = 0;
+        self.run = None;
+        self.screen(Phase::Net);
+    }
+
+    /// Out of a network game, back to the network page.
+    fn leave(&mut self, why: Option<String>) {
+        log::info!("left the network game: {why:?}");
+        let (pick, course) = (self.pick, self.single);
+        self.rebuild(Phase::Net, course, pick, &[pick], None);
+        self.browse(why);
+    }
+
+    /// Racers other people have, over the network.
+    fn taken(&self) -> Vec<usize> {
+        match self.link.as_deref() {
+            Some(Link::Host(h)) => h.seats.iter().map(|s| s.pick).collect(),
+            Some(Link::Guest(g)) => g.lobby.iter().flat_map(|l| &l.players).filter(|p| Some(p.0) != g.seat).map(|p| p.2).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The next racer `step` along that nobody else has.
+    fn choose(&mut self, step: usize) {
+        let taken = self.taken();
+        for _ in 0..ROSTER.len() {
+            self.pick = (self.pick + step) % ROSTER.len();
+            if !taken.contains(&self.pick) {
+                break;
+            }
+        }
+        let pick = self.pick;
+        match self.link.as_deref_mut() {
+            Some(Link::Guest(g)) => g.send_pick(pick),
+            Some(Link::Host(h)) => h.hurry(),
+            _ => {}
+        }
+    }
+
+    /// What to call a racer: whoever drives it over the network, or its own
+    /// name.
+    fn called(&self, who: usize) -> String {
+        let name = match self.link.as_deref() {
+            Some(Link::Host(h)) if who == self.pick => Some(&h.name),
+            Some(Link::Host(h)) => h.seats.iter().find(|s| s.pick == who).map(|s| &s.name),
+            Some(Link::Guest(g)) => g.lobby.iter().flat_map(|l| &l.players).find(|p| p.2 == who).map(|p| &p.1),
+            _ => None,
+        };
+        name.map_or(ROSTER[who].name.to_string(), |n| n.chars().take(8).collect())
+    }
+
+    /// People the host should wait for before going on, and for how many
+    /// seconds more at the most.
+    fn waiting(&self) -> Option<(String, f32)> {
+        if !self.hosting() {
+            return None;
+        }
+        let left = PATIENCE - (self.race.time() - self.race.racers[self.pick].finished?);
+        let still: Vec<String> = self.race.racers.iter().filter(|r| r.is_player() && r.finished.is_none()).map(|r| self.called(r.who)).collect();
+        (left > 0.0 && !still.is_empty()).then(|| (still.join(", "), left))
+    }
+
+    /// The host's word on where everything stands.
+    fn lobby(&self, h: &crate::netplay::Host) -> crate::proto::Lobby {
+        let mut l = h.lobby(self.course, self.level, self.pick, self.phase == Phase::Race);
+        l.run = self.run.clone();
+        l.standings = self.phase == Phase::Standings;
+        l.cup = (self.phase == Phase::Cup && self.cup_pick < CUPS.len()).then_some(self.cup_pick);
+        l
     }
 
     /// Network work for this tick. True when it has handled the tick (a
     /// guest in a race only shows what the host sends).
     fn net_tick(&mut self, input: &mut Input) -> bool {
-        let racing = self.phase == Phase::Race;
-        let (pick, course, level) = (self.pick, self.course, self.level);
-        let mut link = self.link.take().unwrap();
-        let mut handled = false;
-        #[allow(clippy::type_complexity)]
-        let mut guest_frames: Option<(bool, Vec<(u32, Box<crate::race::Snap>)>, Option<crate::proto::Lobby>, Option<usize>)> = None;
+        // taken out for the duration; every way out puts it back or drops it
+        let Some(mut link) = self.link.take() else { return false };
         match link.as_mut() {
             Link::Host(h) => {
-                for who in h.poll(pick, racing) {
+                let racing = self.phase == Phase::Race;
+                let before = h.seats.len();
+                for who in h.poll(self.pick, racing, self.run.is_some()) {
                     if racing {
                         crate::netplay::hand_to_ai(&mut self.race, who, self.seed);
                     }
                 }
+                if h.seats.len() > before {
+                    self.sounds.push((Sfx::Ding, 1.0));
+                }
                 if !racing {
-                    let lobby = h.lobby(course, level, pick, false);
+                    let lobby = self.lobby(h);
                     h.send_lobby(DT, lobby);
                 }
+                self.link = Some(link);
+                false
             }
             Link::Browse(b) => {
                 b.refresh();
-                if self.phase == Phase::Title && input.cmds.contains(&Cmd::Confirm) {
-                    if let Some(f) = b.found.first() {
-                        log::info!("joining {} at {}", f.beacon.name, f.from);
-                        let name = b.name.clone();
-                        *link = Link::join(f.addr(), name);
-                        input.cmds.retain(|c| *c != Cmd::Confirm);
-                    }
-                }
+                self.net_row = self.net_row.min(b.found.len());
+                self.link = Some(link);
+                false
             }
             Link::Guest(g) => {
                 g.keep_alive(DT);
+                let heard = g.poll();
                 if g.gone {
-                    // back to racing alone
-                    log::info!("left the network game: {}", g.status);
-                    let status = g.status.clone();
-                    self.link = None;
-                    self.rebuild(Phase::Title, course, pick, &[pick], None);
-                    self.flash = Some((status.to_uppercase(), 2.0, (240, 120, 110)));
+                    let why = g.status.clone();
+                    self.leave(Some(why));
                     return true;
                 }
-                let heard = g.poll();
-                if racing {
-                    let c = input.controls(Instant::now());
-                    g.send_input(c);
-                }
+                let my = g.my_pick();
                 let mut frames = Vec::new();
+                let mut lobby = None;
                 for h in heard {
                     match h {
-                        Heard::Lobby(l) => {
-                            self.course = l.course.min(courses().len() - 1);
-                            self.level = l.level;
-                        }
+                        Heard::Lobby(l) => lobby = Some(l),
                         Heard::Frame(no, snap) => frames.push((no, snap)),
                     }
                 }
-                let my = g.my_pick();
-                let lobby = g.lobby.clone();
-                if let Some(&(no, _)) = frames.first() {
-                    let start = (!racing || g.race_no != no) && lobby.is_some() && my.is_some();
-                    if start {
-                        g.race_no = no;
-                    }
-                    guest_frames = Some((start, frames, lobby, my));
-                } else if racing {
-                    handled = true;
+                // a race we have not built yet: once the lobby that goes
+                // with it is here, so the course and the drivers are right
+                let start = match (frames.last(), &g.lobby) {
+                    (Some(&(no, _)), Some(l)) if l.race_no == no && l.racing && (g.race_no != no || self.phase != Phase::Race) => Some((no, l.clone())),
+                    _ => None,
+                };
+                if let Some((no, _)) = &start {
+                    g.race_no = *no;
                 }
-                if racing {
-                    // menus and the like still work while racing as a guest
-                    let cmds: Vec<Cmd> = input.cmds.drain(..).collect();
-                    for c in cmds {
-                        match c {
-                            Cmd::Exit => self.exit = true,
-                            Cmd::Help => self.help = !self.help,
-                            Cmd::Mute | Cmd::Music => self.audio_cmds.push(c),
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-        self.link = Some(link);
-        if let Some((start, frames, lobby, my)) = guest_frames {
-            if start {
-                if let (Some(l), Some(my)) = (lobby, my) {
-                    // the host started a race: build ours to match
+                let race_no = g.race_no;
+                self.link = Some(link);
+                let Some(my) = my else { return false };
+                if let Some((_, l)) = start {
                     let humans: Vec<usize> = l.players.iter().map(|p| p.2).collect();
                     let link = self.link.take();
                     self.level = l.level;
-                    self.rebuild(Phase::Race, l.course.min(courses().len() - 1), my, &humans, link);
+                    self.run = l.run;
+                    self.rebuild(Phase::Race, l.course, my, &humans, link);
+                    input.clear();
+                } else if let Some(l) = lobby {
+                    self.heard_lobby(l, my);
                 }
-            }
-            if self.phase == Phase::Race {
-                for (_, snap) in frames {
+                if self.phase != Phase::Race {
+                    return false;
+                }
+                let c = input.controls(Instant::now());
+                if let Some(Link::Guest(g)) = self.link.as_deref_mut() {
+                    g.send_input(c);
+                }
+                for (_, snap) in frames.into_iter().filter(|f| f.0 == race_no) {
                     self.t += DT;
                     self.race.apply(*snap);
                     self.after_step();
                 }
-                handled = true;
+                // menus and the like still work while racing as a guest
+                for c in std::mem::take(&mut input.cmds) {
+                    match c {
+                        Cmd::Exit => self.exit = true,
+                        Cmd::Help => self.help = !self.help,
+                        Cmd::Mute | Cmd::Music => self.audio_cmds.push(c),
+                        Cmd::Back | Cmd::Confirm if self.help => self.help = false,
+                        Cmd::Back if self.paused => {
+                            self.leave(None);
+                            return true;
+                        }
+                        Cmd::Back => self.paused = true,
+                        Cmd::Confirm => self.paused = false,
+                        _ => {}
+                    }
+                }
+                true
             }
         }
-        handled
+    }
+
+    /// A guest follows the host from screen to screen.
+    fn heard_lobby(&mut self, l: crate::proto::Lobby, my: usize) {
+        self.level = l.level;
+        match self.phase {
+            Phase::Net => {
+                self.pick = my;
+                self.screen(Phase::Select);
+            }
+            Phase::Race | Phase::Select if l.standings && l.run.is_some() => {
+                self.pick = my;
+                self.run = l.run;
+                self.show_standings();
+            }
+            // the host is choosing again: back to the racers
+            Phase::Race | Phase::Standings if !l.racing && !l.standings => {
+                let link = self.link.take();
+                self.run = None;
+                self.rebuild(Phase::Select, l.course, my, &[my], link);
+            }
+            _ => {}
+        }
     }
 
     fn player_done(&self) -> bool {
@@ -851,6 +1011,10 @@ impl Game {
             Phase::Story => {}
             Phase::Select => self.draw_select_canvas(cv, big),
             Phase::Course => self.draw_course_canvas(cv, big),
+            Phase::Net => {
+                dim(cv);
+                big_text(cv, "RACE TOGETHER", cv.h as i32 / 8, big, (250, 210, 70));
+            }
             Phase::Cup => self.draw_cup_canvas(cv, big),
             Phase::Standings => self.draw_standings_canvas(cv, big),
             Phase::Race => self.draw_race_canvas(cv, big),
@@ -876,6 +1040,7 @@ impl Game {
             Phase::Story => self.draw_story(buf, area),
             Phase::Select => self.draw_select_hud(buf, area),
             Phase::Course => self.draw_course_hud(buf, area),
+            Phase::Net => self.draw_net_hud(buf, area),
             Phase::Cup => self.draw_cup_hud(buf, area),
             Phase::Standings => self.draw_standings_hud(buf, area),
             Phase::Race => self.draw_race_hud(buf, area, input),
@@ -973,7 +1138,7 @@ impl Game {
         let (mw, mh) = ((w / 5).clamp(12, 34), (h / 4).clamp(5, 14));
         let marks = [(self.race.track.pts[0].0, self.race.track.pts[0].1, (255, 210, 80), '●')];
         render::minimap(buf, Rect::new(w.saturating_sub(mw + 2), (h as f32 * 0.22) as u16, mw, mh), &self.race.track.pts, &marks);
-        self.draw_net_status(buf, area, 1);
+        self.draw_lobby(buf, area);
     }
 
     fn draw_cup_canvas(&self, cv: &mut Canvas, big: i32) {
@@ -1000,6 +1165,7 @@ impl Game {
         let y = course_lines(h as i32).max(0) as u16;
         let single = [courses()[self.single].0];
         let (about, list): (&str, &[&str]) = CUPS.get(self.cup_pick).map_or(("Any course you like, one race.", &single), |c| (c.about, c.courses));
+        self.draw_lobby(buf, area);
         // a map of each course, side by side
         let big = (w as i32 / 70).clamp(1, 4);
         let top = (cup_name_y(h as i32 * 2, big) / 2 + 2 * big + 1) as u16;
@@ -1059,7 +1225,7 @@ impl Game {
         let mut lines = vec![if run.over() { run.cup().name.to_string() } else { format!("After race {} of {}", run.done, run.cup().courses.len()) }, String::new()];
         for (p, i) in run.standings().into_iter().enumerate() {
             let mark = if i == self.pick { "  <" } else { "   " };
-            lines.push(format!("{}  {:<9}{:>3}  +{:<2}{mark}", p + 1, ROSTER[i].name, run.points[i], run.gained[i]));
+            lines.push(format!("{}  {:<9}{:>3}  +{:<2}{mark}", p + 1, self.called(i), run.points[i], run.gained[i]));
         }
         let (keys, x) = match run.next_course() {
             Some(next) => {
@@ -1069,6 +1235,13 @@ impl Game {
             }
             // beside the podium
             None => ("Enter: the cups    Esc: title", Some((area.width as f32 * 0.62) as u16)),
+        };
+        let keys = if self.guesting() {
+            "The host goes on from here    Esc: leave"
+        } else if self.hosting() && run.over() {
+            "Enter: the cups"
+        } else {
+            keys
         };
         let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
         let w = refs.iter().map(|l| l.chars().count()).max().unwrap_or(0) as u16 + 6;
@@ -1160,19 +1333,20 @@ impl Game {
                 put_text(buf, x + 11 + j, yy, "█", panel_style().fg(if on { Color::Rgb(c.0, c.1, c.2) } else { Color::Rgb(50, 56, 90) }));
             }
         }
-        self.draw_net_status(buf, area, 1);
-        let keys = if self.guesting() { "Left/Right: choose    the host starts the race    Esc: back" } else { "Left/Right: choose    Enter: go on    Esc: back    F1: help" };
+        self.draw_lobby(buf, area);
+        let keys = if self.guesting() { "Left/Right: choose    The host starts the race    Esc: leave" } else { "Left/Right: choose    Enter: go on    Esc: back    F1: help" };
         put_text(buf, area.width.saturating_sub(keys.len() as u16) / 2, area.height.saturating_sub(3), keys, accent_style());
         let pos = format!("{} of {}", self.pick + 1, ROSTER.len());
         put_text(buf, area.width.saturating_sub(pos.len() as u16) / 2, area.height.saturating_sub(4), &pos, panel_style());
     }
 
     fn draw_title_hud(&self, buf: &mut Buffer, area: Rect, input: &Input) {
-        self.draw_net_status(buf, area, 1);
         let y1 = area.height.saturating_sub(TITLE_HINTS as u16 - 1);
         let level = format!("Rivals:  {}  (Up/Down)", DIFFICULTY[self.level].0);
         put_text(buf, area.width.saturating_sub(level.len() as u16) / 2, y1.saturating_sub(1), &level, panel_style());
-        let keys = "Enter: choose racer    F1 or H: help    Esc: quit";
+        let play = if self.together { " Play:  together, on the network  (Left/Right) " } else { " Play:  alone  (Left/Right) " };
+        put_text(buf, area.width.saturating_sub(play.len() as u16) / 2, y1, play, accent_style());
+        let keys = "Enter: go on    F1 or H: help    Esc: quit";
         put_text(buf, area.width.saturating_sub(keys.len() as u16) / 2, y1 + 1, keys, panel_style());
         if !input.exact {
             let l = "In this terminal: Up starts the gas, Down stops it, Space starts and ends a drift";
@@ -1265,7 +1439,7 @@ impl Game {
                 let rc = &r.racers[i];
                 let c = ROSTER[rc.who].colour();
                 let st = if i == me { accent_style() } else { Style::default().fg(Color::Rgb(c.0, c.1, c.2)).bg(Color::Rgb(14, 18, 44)) };
-                put_text(buf, 1, y0 + place as u16 - 1, &format!(" {place} {:<8}", ROSTER[rc.who].name), st);
+                put_text(buf, 1, y0 + place as u16 - 1, &format!(" {place} {:<8}", self.called(rc.who)), st);
             }
         }
         if let (Some(item), true) = (p.item, p.roulette == 0.0) {
@@ -1311,7 +1485,11 @@ impl Game {
             render::minimap(buf, Rect::new(area.width - mw - 1, 0, mw, mh), &r.track.pts, &marks);
             put_text(buf, area.width - mw - 1, mh, &format!("{:^w$}", r.track.name, w = mw as usize), panel_style());
         }
-        if self.paused {
+        if self.paused && self.link.is_some() {
+            let leave = if self.guesting() { "Esc      leave the race" } else { "Esc      end the race for everyone" };
+            let again = if self.guesting() { "" } else { "R        start it again" };
+            draw_box(buf, area, &["THE RACE GOES ON", "", "Enter    back to it", leave, again]);
+        } else if self.paused {
             draw_box(buf, area, &["PAUSED", "", "Enter/P  resume", "R        restart", if self.run.is_some() { "Esc      leave the cup" } else { "Esc      quit to title" }, "F1 or H  help"]);
         }
         if let Some(total) = p.finished {
@@ -1323,7 +1501,7 @@ impl Game {
                     let time = rc.finished.map_or("racing...".to_string(), fmt_time);
                     let mark = if i == me { "  <" } else { "" };
                     let points = if self.run.is_some() { format!("  +{:<2}", cup::points_for(place)) } else { String::new() };
-                    lines.push(format!("{place}  {:<9}{time:<9}{points}{mark}", ROSTER[rc.who].name));
+                    lines.push(format!("{place}  {:<9}{time:<9}{points}{mark}", self.called(rc.who)));
                 }
                 lines.push(String::new());
                 for (i, t) in p.lap_times.iter().enumerate() {
@@ -1347,7 +1525,13 @@ impl Game {
                 });
                 lines.push(santa_says(p.place, p.caught).to_string());
                 lines.push(String::new());
-                lines.push(if self.run.is_some() { "Enter: cup standings    Esc: leave the cup" } else { "Enter: next course    R: race again    Esc: title" }.into());
+                lines.push(if let Some((who, secs)) = self.waiting() {
+                    format!("Waiting for {who} (at most {secs:.0} s)")
+                } else if self.guesting() {
+                    "The host goes on from here    Esc: leave".into()
+                } else if self.hosting() {
+                    if self.run.is_some() { "Enter: cup standings    Esc: leave the cup" } else { "Enter: next course    R: race again    Esc: the cups" }.into()
+                } else if self.run.is_some() { "Enter: cup standings    Esc: leave the cup".into() } else { "Enter: next course    R: race again    Esc: title".into() });
                 let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
                 draw_box(buf, area, &refs);
             }
@@ -1404,42 +1588,67 @@ impl Game {
         (self.race.weather.blizzard * 0.8 + near * 0.6).min(1.0) * gain
     }
 
-    /// Who's in, and how to join, on the menus.
-    fn draw_net_status(&self, buf: &mut Buffer, area: Rect, y: u16) {
-        let Some(link) = self.link.as_deref() else { return };
-        let mut lines: Vec<String> = Vec::new();
-        match link {
-            Link::Host(h) => {
-                let mut names = vec![format!("{} ({})", h.name, ROSTER[self.pick].name)];
-                names.extend(h.seats.iter().map(|s| format!("{} ({})", s.name, ROSTER[s.pick].name)));
-                lines.push(format!(" HOSTING: {} ", h.status));
-                lines.push(format!(" racers: {} ", names.join(", ")));
-                if let Some(id) = &h.id {
-                    lines.push(format!(" over the internet: sleighride --join {id} "));
-                }
+    /// The network page: host, or join one of the races found.
+    fn draw_net_hud(&self, buf: &mut Buffer, area: Rect) {
+        let (w, h) = (area.width, area.height);
+        let centre = |buf: &mut Buffer, y: u16, text: &str, style: Style| put_text(buf, w.saturating_sub(text.chars().count() as u16) / 2, y, text, style);
+        let bad = Style::default().fg(Color::Rgb(255, 230, 230)).bg(Color::Rgb(150, 20, 30)).add_modifier(Modifier::BOLD);
+        let y = h * 3 / 10;
+        let mut keys = "Up/Down: choose    Enter: go    Esc: back";
+        match self.link.as_deref() {
+            Some(Link::Guest(g)) => {
+                centre(buf, y + 2, &format!(" {} ", g.status), accent_style());
+                keys = "Esc: back";
             }
-            Link::Guest(g) => {
-                lines.push(format!(" NETWORK: {} ", g.status));
-                if let Some(l) = &g.lobby {
-                    let names: Vec<String> = l.players.iter().map(|p| format!("{} ({})", p.1, ROSTER[p.2.min(ROSTER.len() - 1)].name)).collect();
-                    lines.push(format!(" racers: {} ", names.join(", ")));
-                    lines.push(format!(" course: {}, rivals {} ", courses()[l.course.min(courses().len() - 1)].0, DIFFICULTY[l.level.min(DIFFICULTY.len() - 1)].0));
+            Some(Link::Browse(b)) => {
+                let mut rows = vec!["Host a race for the others to join".to_string()];
+                rows.extend(b.found.iter().map(|f| {
+                    let n = f.beacon.players;
+                    format!("Join {}: {n} racer{}{}", f.beacon.name, if n == 1 { "" } else { "s" }, if f.beacon.in_game { ", racing now" } else { "" })
+                }));
+                let wide = rows.iter().map(|r| r.chars().count()).max().unwrap_or(0);
+                for (i, r) in rows.iter().enumerate() {
+                    let on = i == self.net_row;
+                    centre(buf, y + 2 + i as u16 + (i > 0) as u16, &format!(" {} {r:<wide$} ", if on { ">" } else { " " }), if on { accent_style() } else { panel_style() });
                 }
-            }
-            Link::Browse(b) => {
                 if b.found.is_empty() {
-                    lines.push(format!(" {} ", b.status));
-                } else {
-                    for f in &b.found {
-                        lines.push(format!(" found: {}'s race ({} in{}) ", f.beacon.name, f.beacon.players, if f.beacon.in_game { ", racing" } else { "" }));
-                    }
-                    lines.push(" Enter: join the first ".into());
+                    centre(buf, y + 4, &format!(" {} ", b.status), panel_style());
                 }
             }
+            _ => {}
         }
-        for (i, l) in lines.iter().enumerate() {
-            let w = l.chars().count() as u16;
-            put_text(buf, area.width.saturating_sub(w) / 2, y + i as u16, l, accent_style());
+        if let Some(n) = &self.notice {
+            centre(buf, y, &format!(" {n} "), bad);
+        }
+        centre(buf, h.saturating_sub(5), " Up to eight on the same network. One hosts, the others join. ", panel_style());
+        centre(buf, h.saturating_sub(4), &format!(" You are {}  (--name changes it) ", self.name), panel_style());
+        centre(buf, h.saturating_sub(2), keys, accent_style());
+    }
+
+    /// On the menus of a network game: who is in along the top, and on the
+    /// racer page what the host is up to, or how to join from afar.
+    fn draw_lobby(&self, buf: &mut Buffer, area: Rect) {
+        let centre = |buf: &mut Buffer, y: u16, text: &str| put_text(buf, area.width.saturating_sub(text.chars().count() as u16) / 2, y, text, accent_style());
+        let list = |players: Vec<(&str, usize)>| players.iter().map(|(n, p)| format!("{n} ({})", ROSTER[*p].name)).collect::<Vec<_>>().join(", ");
+        let last = area.height.saturating_sub(1);
+        match self.link.as_deref() {
+            Some(Link::Host(h)) => {
+                let mut players = vec![(h.name.as_str(), self.pick)];
+                players.extend(h.seats.iter().map(|s| (s.name.as_str(), s.pick)));
+                let line = if h.id.is_none() { format!(" Hosting: {} ", h.status) } else if h.seats.is_empty() { " Hosting: waiting for others to join ".into() } else { format!(" Together: {} ", list(players)) };
+                centre(buf, 0, &line);
+                if let (Phase::Select, Some(id)) = (self.phase, &h.id) {
+                    let far = format!(" From another network: --join {id} ");
+                    centre(buf, last, &if far.len() > area.width as usize { format!(" --join {id} ") } else { far });
+                }
+            }
+            Some(Link::Guest(g)) => {
+                let Some(l) = &g.lobby else { return };
+                centre(buf, 0, &format!(" Together: {} ", list(l.players.iter().map(|p| (p.1.as_str(), p.2)).collect())));
+                let what = l.cup.map_or(courses()[l.course].0, |c| CUPS[c].name);
+                centre(buf, last, &format!(" The host is looking at {what}, rivals {} ", DIFFICULTY[l.level].0));
+            }
+            _ => {}
         }
     }
 
@@ -2003,5 +2212,106 @@ mod tests {
         assert!(g.hint(&input).unwrap().contains("Deep snow"));
         g.save.record(Kind::Race, "Eggnogg", 140.0, "Bob");
         assert_eq!(g.hint(&input), None);
+    }
+
+    /// Two games in one process, over a real connection.
+    struct Pair {
+        host: Game,
+        guest: Game,
+        keys: (Input, Input),
+    }
+
+    impl Pair {
+        /// Tick both until `done`, no faster than the network needs.
+        fn until(&mut self, what: &str, done: impl Fn(&Game, &Game) -> bool) {
+            let t = Instant::now();
+            while !done(&self.host, &self.guest) {
+                assert!(t.elapsed().as_secs() < 25, "never got to: {what} (host {:?}, guest {:?}, {:?})", self.host.phase, self.guest.phase, self.guest.notice);
+                self.host.race.autopilot = true;
+                for _ in 0..8 {
+                    self.host.tick(&mut self.keys.0);
+                    self.guest.tick(&mut self.keys.1);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        fn host_press(&mut self, c: Cmd) {
+            self.keys.0.cmds.push(c);
+            self.host.tick(&mut self.keys.0);
+        }
+        fn guest_press(&mut self, c: Cmd) {
+            self.keys.1.cmds.push(c);
+            self.guest.tick(&mut self.keys.1);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a local network that carries broadcasts; run by hand"]
+    fn a_host_and_a_guest_race_a_cup_together() {
+        let mut p = Pair { host: Game::new(Phase::Title, 0, 0, 1), guest: Game::new(Phase::Title, 0, 0, 1), keys: (Input::new(true), Input::new(true)) };
+        (p.host.name, p.guest.name) = (format!("h{}", std::process::id()), "Anna".into());
+        (p.host.story_seen, p.guest.story_seen) = (true, true);
+        // from the title to the network page
+        for c in [Cmd::Right, Cmd::Confirm] {
+            p.host_press(c);
+            p.guest_press(c);
+        }
+        assert_eq!((p.host.phase, p.guest.phase), (Phase::Net, Phase::Net));
+        p.host_press(Cmd::Confirm);
+        assert_eq!(p.host.phase, Phase::Select);
+        let name = p.host.name.clone();
+        let row = |g: &Game| match g.link.as_deref() {
+            Some(Link::Browse(b)) => b.found.iter().position(|f| f.beacon.name == name),
+            _ => None,
+        };
+        p.until("finding the host", |_, g| row(g).is_some());
+        p.guest.net_row = row(&p.guest).unwrap() + 1;
+        p.guest_press(Cmd::Confirm);
+        p.until("the guest being let in", |_, g| g.phase == Phase::Select);
+        assert_eq!(ROSTER[p.guest.pick].name, "Holly", "Bob is the host's");
+        // round to Befana, past Bob
+        p.guest_press(Cmd::Left);
+        assert_eq!(ROSTER[p.guest.pick].name, "Befana");
+        p.until("the host hearing the choice", |h, _| h.taken() == [7]);
+        // the Sugar Cup
+        p.host_press(Cmd::Confirm);
+        p.host_press(Cmd::Right);
+        p.until("the guest hearing the cup", |_, g| screen_text(g, &Input::new(true)).contains("looking at The Sugar Cup"));
+        p.host_press(Cmd::Confirm);
+        for (i, course) in CUPS[1].courses.iter().enumerate() {
+            p.until("the guest in the race", |_, g| g.phase == Phase::Race && g.race.track.name == *course);
+            let text = screen_text(&p.guest, &Input::new(true));
+            assert!(text.contains(&format!("SUGAR CUP {}/3", i + 1)) && text.contains("Anna"), "{text}");
+            // the race goes on whatever the host has open
+            if i == 0 {
+                p.host_press(Cmd::Back);
+                let at = p.host.race.clock;
+                p.until("the race going on", |h, _| h.race.clock > at + 1.0);
+                p.host_press(Cmd::Confirm);
+            }
+            p.until("the host's finish", |h, _| h.player_done());
+            if let Some((who, _)) = p.host.waiting() {
+                assert_eq!(who, "Anna");
+                p.host_press(Cmd::Confirm);
+                assert_eq!(p.host.phase, Phase::Race, "the host waits");
+            }
+            p.until("both finishing", |h, g| h.waiting().is_none() && g.player_done());
+            p.host_press(Cmd::Confirm);
+            assert_eq!(p.host.phase, Phase::Standings);
+            p.until("the guest at the standings", |_, g| g.phase == Phase::Standings);
+            assert_eq!(p.host.run, p.guest.run);
+            p.host_press(Cmd::Confirm);
+        }
+        let place = p.guest.save.cup_place("The Sugar Cup", "Normal");
+        assert!(place.is_some_and(|x| (1..=8).contains(&x)), "the guest keeps their own place");
+        assert_eq!(p.host.phase, Phase::Cup);
+        p.until("the guest back with the racers", |_, g| g.phase == Phase::Select);
+        assert_eq!(p.guest.pick, 7);
+        // the host closes: the guest is told
+        p.host_press(Cmd::Back);
+        p.host_press(Cmd::Back);
+        assert_eq!(p.host.phase, Phase::Net);
+        p.until("the guest hearing the host go", |_, g| g.phase == Phase::Net);
+        assert_eq!(p.guest.notice.as_deref(), Some("the host has gone"));
     }
 }

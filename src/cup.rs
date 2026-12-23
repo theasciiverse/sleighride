@@ -3,6 +3,7 @@
 //! the last race wins the cup.
 
 use crate::roster::ROSTER;
+use serde::{Deserialize, Serialize};
 
 pub struct Cup {
     pub name: &'static str,
@@ -52,7 +53,7 @@ pub fn course_index(name: &str) -> usize {
 }
 
 /// A cup being raced.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Run {
     pub cup: usize,
     /// Races finished.
