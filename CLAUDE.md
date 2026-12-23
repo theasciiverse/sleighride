@@ -110,8 +110,27 @@ Playable (2026-10-05): two courses, six racers, items, Santa.
   close get kissed, stop dead with hearts, and you get a little boost)
 - Santa: from the leader's lap 2, roars in 90 m behind the last racer at
   1.3x top speed, ignores pines, shoves others aside, catches the leader
-  (two full spins), rests 22 s, comes again. Warnings: banner, distance bar,
-  "SANTA'S AFTER YOU!" when it's you
+  (two full spins), rests 22 s, comes again. Warnings: banner, distance bar
+- Dodging Santa (2026-12-23, David: "a mechanism where you have a chance to
+  avoid Santa"; he keeps to the road and can't brake easily, so swerve enough
+  and he misses): he eases off 24 units behind the leader and aims for 0.8 s,
+  his headlights lighting your lane and following you (amber, `Beam` in
+  render.rs, since the camera never sees him coming); then they turn red,
+  the line is fixed and he reaches you in 1.75 s (1.6
+  and 1.45 on later visits, `CHARGE_TIME`). Out of the strip he goes straight
+  past ("HE MISSED YOU!"). A present dropped in his way stops him ("OOH! FOR
+  ME?"). He never aims at someone in the air, spun out or on sheer ice, nor
+  with a kicker, ice, gap or cottage in the next 120 units (`santa_fair`);
+  against rivals he skips the warning.
+  The light and the distance in the bottom bar are the only clues (David,
+  2026-12-23: a big "DODGE!" was "a bit over the top"); no big text or horn.
+  Rivals dodge about a third of the time (`RIVAL_NERVE`). Without key
+  releases a tapped key can't out-turn a bend, so there only the outside
+  works; tested for held and tapped steering. `--shot ... 20l` / `20L`: Santa
+  aiming / charging
+- Known, not yet tuned: Pip wins too often on Candy Cane Forest (average
+  place 2.6 over 160 races before dodging, 2.2 since; the by-hand balance
+  test wants 2.9 or more, so it fails there). 40 races were too few to see it
 - Handling: speed closing in on top speed, hop into a drift, three spark
   tiers (frost blue, gold, aurora) released as boosts, deep powder slows you
   and stops sparks, ice has a tenth of the grip, snowbanks and pines you
@@ -147,7 +166,7 @@ Playable (2026-10-05): two courses, six racers, items, Santa.
 - Racing together (2026-12-23): from the title (Left/Right: alone or
   together) to the network page (`Phase::Net`: host, or join a race found on
   the network); `--host` and `--join` go straight there. Cups work over the
-  network: the lobby (`proto::Lobby`, protocol 2) carries the run, guests
+  network: the lobby (`proto::Lobby`, protocol 3) carries the run, guests
   follow the host's screens (`Game::heard_lobby`) and keep their own trophies
   and records. Racers are locked during a cup; someone back under the same
   name gets their racer again, a newcomer between races takes over a

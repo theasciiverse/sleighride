@@ -16,8 +16,13 @@
 //!   close gets a kiss and stops dead, and you get a little boost.
 //!
 //! Santa: once the leader is on lap 2 he comes roaring up from behind in his
-//! snowplough and hunts whoever is in front. Catching them spins them out
-//! hard; then he goes off to cool down, and comes back.
+//! snowplough and hunts whoever is in front. He eases off just behind them
+//! and takes aim, his headlights following them (`Stage::Aim`), then charges
+//! down the line he picked (`Stage::Charge`). Catching them spins them out
+//! hard; but the plough is heavy, can't brake and keeps to the road, so
+//! whoever swerves out of the headlights sees him go straight past, and he
+//! always stops for a present left in his way. Then he goes off to cool
+//! down, and comes back.
 
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +44,30 @@ const SANTA_REST: f32 = 22.0;
 /// speeds off.
 pub const GLOAT: f32 = 5.0;
 pub const GLOAT_CRAWL: f32 = 2.8;
+/// How close he has to come to clip someone, or to spot a present.
+pub const SANTA_REACH: f32 = 4.8;
+/// How close behind his target he has an eye for presents.
+const SPOTS_PRESENT: f32 = 60.0;
+/// He eases off to about this far behind while he takes aim...
+const SIT_BACK: f32 = 24.0;
+/// ...for this long, his headlights following the one he is after...
+const AIM_TIME: f32 = 0.8;
+/// ...then charges down the line he picked, reaching them this long after:
+/// the time to get out of his way, shorter each time he comes.
+const CHARGE_TIME: [f32; 3] = [1.75, 1.6, 1.45];
+/// Outrun him this long and he gives up.
+const CHARGE_LIMIT: f32 = 3.0;
+/// He only takes aim with this much clear road ahead (samples).
+const CLEAR_ROAD: isize = 120;
+/// The furthest off the middle of the road he aims: the plough keeps to
+/// the road, so deep snow is safe from him (and slow).
+const AIM_WIDE: f32 = 10.0;
+/// He's heavy: no brakes to speak of, he only eases off (units/s^2)...
+const EASE_OFF: f32 = 12.0;
+/// ...and he is slow to follow someone across the road (share a second).
+const FOLLOW: f32 = 3.0;
+/// How often a rival sees him coming and gets out of the way.
+const RIVAL_NERVE: f32 = 0.35;
 const MISTLETOE_TIME: f32 = 8.0;
 const KISS_R: f32 = 5.0;
 /// How long a clip round the ear shows: the swing, then the stars.
@@ -102,6 +131,8 @@ pub struct Racer {
     pub smooched: f32,
     /// Times Santa has caught this racer.
     pub caught: u8,
+    /// Times he went for them and missed.
+    pub dodged: u8,
     /// A clip round the ear just landed: the mitten, then dizzy stars.
     pub clipped: f32,
 }
@@ -150,6 +181,27 @@ pub struct ItemBox {
     pub gone: f32,
 }
 
+/// Where Santa is in his hunt.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub enum Stage {
+    /// Coming up the road.
+    Chase,
+    /// Just behind, headlights following his target; seconds left.
+    Aim(f32),
+    /// Committed to his line: how far round the lap he is, how far off the
+    /// middle, how fast, and for how long he has been at it.
+    Charge { at: f32, side: f32, speed: f32, t: f32 },
+}
+
+/// How a visit ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Outcome {
+    Caught,
+    Missed,
+    /// Stopped for a present left in the road.
+    Present,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Santa {
     pub kart: Kart,
@@ -162,14 +214,29 @@ pub struct Santa {
     pub visits: u32,
     /// After a catch he rumbles on past for a moment before leaving.
     pub gloat: f32,
-    /// Who he just caught, while he gloats.
+    /// Who he was after, while he says his piece.
     pub victim: Option<usize>,
+    pub outcome: Outcome,
+    pub stage: Stage,
+    /// The line he aims down: how far right of the middle of the road.
+    pub line: f32,
 }
 
 impl Santa {
-    /// Rolling past the one he just caught, telling them so.
+    /// Having his say after a visit, as he rolls past (or stands there
+    /// with his present).
     pub fn shouting(&self) -> bool {
         self.active && self.victim.is_some() && self.gloat > GLOAT - GLOAT_CRAWL
+    }
+
+    /// Racer `i` is in his headlights: he is taking aim, or (true) coming.
+    pub fn lit(&self, i: usize) -> Option<bool> {
+        match self.stage {
+            _ if !self.active || self.target != Some(i) => None,
+            Stage::Chase => None,
+            Stage::Aim(_) => Some(false),
+            Stage::Charge { .. } => Some(true),
+        }
     }
 }
 
@@ -178,6 +245,10 @@ impl Santa {
 pub enum Note {
     SantaComing,
     SantaCaught(usize),
+    /// He came down his line at this racer, and they weren't there any more.
+    SantaMissed(usize),
+    /// He was after this racer, but stopped for a present in the road.
+    SantaPresent(usize),
     /// Racer, hit by what (None: Santa or a trap).
     Hit(usize, Option<ShotKind>),
     Burst(f32, f32),
@@ -295,6 +366,7 @@ impl Race {
                 mistletoe: 0.0,
                 smooched: 0.0,
                 caught: 0,
+                dodged: 0,
                 clipped: 0.0,
             });
         }
@@ -326,7 +398,7 @@ impl Race {
             shots: Vec::new(),
             traps: Vec::new(),
             boxes,
-            santa: Santa { kart: santa, active: false, target: None, rest: 0.0, idx: 0, visits: 0, gloat: 0.0, victim: None },
+            santa: Santa { kart: santa, active: false, target: None, rest: 0.0, idx: 0, visits: 0, gloat: 0.0, victim: None, outcome: Outcome::Caught, stage: Stage::Chase, line: 0.0 },
             notes: Vec::new(),
             order: Vec::new(),
             autopilot: false,
@@ -655,6 +727,14 @@ impl Race {
         }
     }
 
+    /// Does rival `i` see Santa coming this time? The same answer all visit.
+    pub fn nerve(&self, i: usize) -> bool {
+        // (a rival's line comes from the race's seed, so this differs by race)
+        let line = self.racers[i].ai.map_or(0, |a| a.offset.to_bits());
+        let h = (i as u32 + 1).wrapping_mul(0x9E37_79B9) ^ (self.santa.visits + 1).wrapping_mul(0x85EB_CA6B) ^ line.wrapping_mul(0xC2B2_AE35);
+        ((h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D) >> 16) as f32 / 65535.0 < RIVAL_NERVE
+    }
+
     fn roll_item(&mut self, place: u8) -> Item {
         let n = self.racers.len().max(2) as f32;
         let f = (place as f32 - 1.0) / (n - 1.0);
@@ -870,6 +950,9 @@ impl Race {
                 self.santa.kart = k;
                 self.santa.idx = i;
                 self.santa.active = true;
+                self.santa.stage = Stage::Chase;
+                self.santa.target = None;
+                self.santa.line = 0.0;
                 self.santa.visits += 1;
                 self.notes.push(Note::SantaComing);
                 log::info!("Santa comes (visit {})", self.santa.visits);
@@ -877,14 +960,15 @@ impl Race {
             return;
         }
         if self.santa.gloat > 0.0 {
-            // roll slowly past the one he caught, shouting, then speed off
+            // roll slowly past the one he was after, shouting, then speed off
             self.santa.gloat -= DT;
             let cruise = match self.santa.victim {
+                Some(_) if self.santa.shouting() && self.santa.outcome == Outcome::Present => 0.0,
                 Some(v) if self.santa.shouting() => self.racers[v].kart.speed + 9.0,
                 // then away at full tilt, out of sight
                 _ => f32::INFINITY,
             };
-            let c = auto::drive_santa_on(self, cruise);
+            let c = auto::drive_santa_on(self, cruise, if self.santa.outcome == Outcome::Caught { 6.0 } else { self.santa.line });
             self.santa.kart.step(c, &self.track);
             if let Some(i) = self.track.idx(self.santa.kart.x, self.santa.kart.y) {
                 self.santa.idx = i;
@@ -895,23 +979,37 @@ impl Race {
             }
             return;
         }
-        // hunt whoever leads among those still racing
-        let target = self.racers.iter().enumerate().filter(|(_, r)| r.finished.is_none()).min_by_key(|(_, r)| r.place).map(|(i, _)| i);
-        self.santa.target = target;
-        let Some(t) = target else {
+        // hunt whoever leads among those still racing; once he has picked his
+        // line he sticks with the one he picked it for
+        let charging = matches!(self.santa.stage, Stage::Charge { .. });
+        if !charging || self.santa.target.is_some_and(|t| self.racers[t].finished.is_some()) {
+            let target = self.racers.iter().enumerate().filter(|(_, r)| r.finished.is_none()).min_by_key(|(_, r)| r.place).map(|(i, _)| i);
+            if target != self.santa.target {
+                self.santa.stage = Stage::Chase;
+            }
+            self.santa.target = target;
+        }
+        let Some(t) = self.santa.target else {
             self.santa.active = false;
             return;
         };
-        let c = auto::drive_santa(self, t);
-        self.santa.kart.step(c, &self.track);
-        if let Some(i) = self.track.idx(self.santa.kart.x, self.santa.kart.y) {
-            self.santa.idx = i;
+        self.santa_drive(t);
+        let (sx, sy, sz) = (self.santa.kart.x, self.santa.kart.y, self.santa.kart.z);
+        // he can't leave a present lying in the snow: one dropped in his way
+        // as he closes in, not the odd ones lying about from earlier
+        let closing = self.santa_gap(t) < SPOTS_PRESENT;
+        if let Some(p) = self.traps.iter().position(|p| closing && (p.x - sx).hypot(p.y - sy) < SANTA_REACH) {
+            let p = self.traps.remove(p);
+            self.notes.push(Note::Burst(p.x, p.y));
+            self.notes.push(Note::SantaPresent(t));
+            self.santa.kart.speed = 0.0;
+            self.santa_done(t, Outcome::Present);
+            return;
         }
-        let (sx, sy) = (self.santa.kart.x, self.santa.kart.y);
         for i in 0..self.racers.len() {
             let k = &mut self.racers[i].kart;
             let d = (k.x - sx).hypot(k.y - sy);
-            if i == t && d < 4.8 {
+            if i == t && d < SANTA_REACH && (k.z - sz).abs() < 6.0 {
                 if !k.stunned() {
                     k.hit(1.6, 2.0);
                 }
@@ -919,15 +1017,9 @@ impl Race {
                 self.racers[i].clipped = CLIP_TIME;
                 self.notes.push(Note::SantaCaught(i));
                 self.notes.push(Note::Hit(i, None));
-                log::info!("Santa caught {}", ROSTER[self.racers[i].who].name);
-                self.santa.gloat = GLOAT;
-                self.santa.victim = Some(i);
                 // he pulls up alongside for the clip, then rolls on past
                 self.santa.kart.speed = self.racers[i].kart.speed + 4.0;
-                self.santa.target = None;
-                // his rest starts once he's gone: take the longer show off
-                // it, so he comes back as soon as when he left after 2 s
-                self.santa.rest = SANTA_REST - (GLOAT - 2.0);
+                self.santa_done(i, Outcome::Caught);
                 return;
             }
             if d < 4.2 && d > 1e-3 {
@@ -936,6 +1028,131 @@ impl Race {
                 k.x += (k.x - sx) / d * push;
                 k.y += (k.y - sy) / d * push;
                 k.speed *= 0.97;
+            }
+        }
+        // past them, or they outran him: that was his go, he can't turn round
+        let outrun = matches!(self.santa.stage, Stage::Charge { t: since, .. } if since > CHARGE_LIMIT);
+        if self.santa_gap(t) < -SANTA_REACH || outrun {
+            self.racers[t].dodged += 1;
+            self.notes.push(Note::SantaMissed(t));
+            self.santa_done(t, Outcome::Missed);
+        }
+    }
+
+    /// That was this visit: he says his piece and leaves.
+    fn santa_done(&mut self, victim: usize, outcome: Outcome) {
+        log::info!("Santa: {outcome:?} {}", ROSTER[self.racers[victim].who].name);
+        let s = &mut self.santa;
+        s.gloat = GLOAT;
+        s.victim = Some(victim);
+        s.outcome = outcome;
+        s.target = None;
+        s.stage = Stage::Chase;
+        // his rest starts once he's gone: take the longer show off
+        // it, so he comes back as soon as when he left after 2 s
+        s.rest = SANTA_REST - (GLOAT - 2.0);
+    }
+
+    /// How far along the road racer `t` is ahead of Santa, in samples.
+    fn santa_gap(&self, t: usize) -> f32 {
+        let n = self.track.len() as i32;
+        let d = (self.racers[t].idx as i32 - self.santa.idx as i32).rem_euclid(n);
+        // only just behind him counts as behind: the leader can be most of
+        // a lap up the road when he sets off
+        (if d > n - 200 { d - n } else { d }) as f32
+    }
+
+    /// Is it a fair moment to go for racer `t`: can they steer, and is the
+    /// road ahead free of anything they have to line up for?
+    fn santa_fair(&self, t: usize) -> bool {
+        let r = &self.racers[t];
+        let tr = &self.track;
+        if r.kart.air || r.kart.stunned() || r.kart.surface == Surface::Ice {
+            return false;
+        }
+        // only people get the clear road
+        if !r.is_player() {
+            return true;
+        }
+        (0..CLEAR_ROAD).step_by(4).all(|j| {
+            let i = tr.ahead(r.idx, j);
+            let (x, y) = tr.pts[i];
+            tr.on_kick(i).is_none() && !tr.in_inlet(i) && !tr.in_crevasse(x, y) && !tr.on_ice(x, y) && !tr.cottages.iter().any(|c| (c.0 - x).hypot(c.1 - y) < tr.half)
+        })
+    }
+
+    /// Santa on the hunt: up the road to just behind his target, aim, then
+    /// charge down the line he picked.
+    fn santa_drive(&mut self, t: usize) {
+        let gap = self.santa_gap(t);
+        let (tk, ti) = (&self.racers[t].kart, self.racers[t].idx);
+        let (cx, cy) = self.track.pts[ti];
+        let (tx, ty) = self.track.tangent(ti);
+        let theirs = ((tk.x - cx) * -ty + (tk.y - cy) * tx).clamp(-AIM_WIDE, AIM_WIDE);
+        let speed = tk.speed.max(0.0);
+        // people get a fair warning; against a rival he comes straight in.
+        // He keeps the front of the field honest: when he took his time
+        // with everyone, one ride ran away with Candy Cane Forest
+        let warn = self.racers[t].is_player();
+        let tgt = t;
+        match self.santa.stage {
+            Stage::Chase | Stage::Aim(_) => {
+                self.santa.line = if gap > 90.0 { 0.0 } else { self.santa.line + (theirs - self.santa.line) * FOLLOW * DT };
+                let c = auto::drive_santa(self);
+                let k = &mut self.santa.kart;
+                let before = k.speed;
+                k.step(c, &self.track);
+                if warn && gap < 90.0 {
+                    // ease off to come up just behind them; if they stop
+                    // short he can't
+                    let want = speed + (gap - SIT_BACK) * 0.35;
+                    if k.speed > want {
+                        k.speed = (before - EASE_OFF * DT).max(want);
+                    }
+                }
+                if let Some(i) = self.track.idx(k.x, k.y) {
+                    self.santa.idx = i;
+                }
+                let near = (8.0..SIT_BACK + 8.0).contains(&gap) && self.santa_fair(t);
+                self.santa.stage = match self.santa.stage {
+                    Stage::Aim(left) if near && left <= DT => {
+                        // committed: from here he can't turn off this line
+                        self.santa.line = theirs;
+                        let time = CHARGE_TIME[(self.santa.visits as usize).clamp(1, CHARGE_TIME.len()) - 1];
+                        let (sx, sy) = (self.santa.kart.x, self.santa.kart.y);
+                        let (px, py) = self.track.pts[self.santa.idx];
+                        let (dx, dy) = self.track.tangent(self.santa.idx);
+                        Stage::Charge { at: self.santa.idx as f32, side: (sx - px) * -dy + (sy - py) * dx, speed: speed.max(20.0) + gap / time, t: 0.0 }
+                    }
+                    Stage::Aim(left) if near => Stage::Aim(left - DT),
+                    _ if near => Stage::Aim(if warn { AIM_TIME } else { 0.0 }),
+                    _ => Stage::Chase,
+                };
+            }
+            Stage::Charge { mut at, mut side, speed, t } => {
+                // straight along the lit strip, whatever the road does; a rival
+                // who hasn't seen him coming doesn't get away by drifting
+                if !warn && !self.nerve(tgt) {
+                    self.santa.line = theirs;
+                }
+                let n = self.track.len();
+                at = (at + speed * DT).rem_euclid(n as f32);
+                side += (self.santa.line - side) * (6.0 * DT).min(1.0);
+                let i = at as usize % n;
+                let f = at.fract();
+                let ((x0, y0), (x1, y1)) = (self.track.pts[i], self.track.pts[(i + 1) % n]);
+                let (dx, dy) = self.track.tangent(i);
+                let k = &mut self.santa.kart;
+                k.events.clear();
+                k.x = x0 + (x1 - x0) * f - dy * side;
+                k.y = y0 + (y1 - y0) * f + dx * side;
+                k.heading = self.track.heading_at(i);
+                k.travel = k.heading;
+                k.speed = speed;
+                k.odo += speed * DT;
+                k.vertical(&self.track);
+                self.santa.idx = i;
+                self.santa.stage = Stage::Charge { at, side, speed, t: t + DT };
             }
         }
     }
@@ -1021,7 +1238,7 @@ mod tests {
         assert_eq!(r.order.len(), ROSTER.len(), "{name}: all finished");
         let t = r.racers[r.order[0]].finished.unwrap();
         let last = r.racers[*r.order.last().unwrap()].finished.unwrap();
-        eprintln!("{name}: winner {t:.1}s, last {last:.1}s, Santa came {} times", r.santa.visits);
+        eprintln!("{name}: winner {t:.1}s, last {last:.1}s, Santa came {} times: caught {}, missed {}", r.santa.visits, r.racers.iter().map(|x| x.caught).sum::<u8>(), r.racers.iter().map(|x| x.dodged).sum::<u8>());
         assert!((90.0..220.0).contains(&t), "{name}: winning time {t}");
         let mut places: Vec<u8> = r.racers.iter().map(|x| x.place).collect();
         places.sort();
@@ -1149,6 +1366,113 @@ mod tests {
         assert!(bytes.len() < 6000, "snapshot is {} bytes", bytes.len());
     }
 
+    /// Santa just behind the player, who leads down a clear road, taking aim.
+    fn hunted(visits: u32, with: Option<Item>, drive: impl Fn(&Race, usize, f32) -> Controls) -> (Race, Note) {
+        let mut r = Race::new(Track::frozen_lake(), Some(0), 1);
+        let p = r.player().unwrap();
+        r.clock = COUNTDOWN + 1.0;
+        let i = (0..r.track.len()).step_by(20).find(|&i| (0..400).step_by(4).all(|j| {
+            let k = r.track.ahead(i, j);
+            let (x, y) = r.track.pts[k];
+            r.track.on_kick(k).is_none() && !r.track.on_ice(x, y)
+        })).unwrap();
+        for k in 0..r.racers.len() {
+            let at = r.track.ahead(i, if k == p { 0 } else { -300 - 12 * k as isize });
+            let (x, y) = r.track.pts[at];
+            let stats = r.racers[k].kart.stats;
+            r.racers[k].kart = Kart::new(x, y, r.track.heading_at(at), stats);
+            r.racers[k].kart.settle(&r.track);
+            r.racers[k].kart.speed = 60.0;
+            r.racers[k].idx = at;
+            r.racers[k].quarter = (at * 4 / r.track.len()) as u8;
+            r.racers[k].lap = if k == p { 2 } else { 1 };
+        }
+        r.place();
+        assert_eq!(r.racers[p].place, 1);
+        let at = r.track.ahead(i, -40);
+        let (x, y) = r.track.pts[at];
+        let mut k = Kart::new(x, y, r.track.heading_at(at), PLOUGH);
+        k.settle(&r.track);
+        k.plough = true;
+        k.speed = 75.0;
+        r.santa = Santa { kart: k, active: true, target: None, rest: 0.0, idx: at, visits, gloat: 0.0, victim: None, outcome: Outcome::Caught, stage: Stage::Chase, line: 0.0 };
+        r.racers[p].item = with;
+        r.racers[p].ammo = 1;
+        // how long he has been charging
+        let mut since = -1.0;
+        for _ in 0..(20.0 / DT) as usize {
+            if let Stage::Charge { t, .. } = r.santa.stage {
+                since = t;
+            }
+            let c = drive(&r, p, since);
+            r.step(c);
+            if let Some(n) = r.notes.iter().find(|n| matches!(n, Note::SantaCaught(_) | Note::SantaMissed(_) | Note::SantaPresent(_))) {
+                let n = *n;
+                return (r, n);
+            }
+        }
+        panic!("Santa never got there: {:?}", r.santa.stage);
+    }
+
+    /// Down the middle of the road.
+    fn steady(r: &Race, p: usize) -> Controls {
+        let k = &r.racers[p].kart;
+        auto::follow(r, k.x, k.y, k.heading, k.speed, 0, r.racers[p].idx, 0.0)
+    }
+
+    #[test]
+    fn santa_clips_a_leader_who_stays_put() {
+        let (r, n) = hunted(1, None, |r, p, _| Controls { drift: false, ..steady(r, p) });
+        assert_eq!(n, Note::SantaCaught(0));
+        assert_eq!((r.racers[0].caught, r.racers[0].dodged), (1, 0));
+        // braking in his lane doesn't help
+        let (_, n) = hunted(1, None, |r, p, s| Controls { drift: false, brake: s > 0.0, ..steady(r, p) });
+        assert_eq!(n, Note::SantaCaught(0));
+    }
+
+    #[test]
+    fn santa_misses_a_leader_who_swerves() {
+        // 0.4 s to see it, then away from the line as a keyboard steers: the
+        // way they lean, or on the way they are already sliding. Terminals
+        // that don't report key releases make a held key a tap, a gap, then a
+        // hold, so people tap away there. His third visit gives the least time
+        for (name, visits) in [("held", 1), ("late key repeat", 1), ("tapping", 1), ("held", 3), ("late key repeat", 3), ("tapping", 3)] {
+            for lean in [-1.0f32, 1.0] {
+                // the road bends right here, and taps steer too gently to
+                // turn in tighter than it does: only the outside will do
+                if name != "held" && lean > 0.0 {
+                    continue;
+                }
+                let (r, n) = hunted(visits, None, |r, p, s| {
+                    let t = s - 0.4;
+                    if t <= 0.0 {
+                        return Controls { drift: false, ..steady(r, p) };
+                    }
+                    let k = &r.racers[p].kart;
+                    let off = r.track.probe(k.x, k.y).map_or(0.0, |c| c.2) - r.santa.line;
+                    let dir = if off.abs() > 1.0 { off.signum() } else { lean };
+                    // steering or not, and since when
+                    let (on, since) = match name {
+                        "held" => (true, t),
+                        "tapping" => (t % 0.2 < 0.11, t % 0.2),
+                        _ => (!(0.11..=0.5).contains(&t), if t > 0.5 { t - 0.5 } else { t }),
+                    };
+                    Controls { steer: if on { dir * (0.2 + 1.8 * since).min(1.0) } else { 0.0 }, gas: true, ..Default::default() }
+                });
+                assert_eq!(n, Note::SantaMissed(0), "{name} {lean} visit {visits}");
+                assert_eq!((r.racers[0].caught, r.racers[0].dodged), (0, 1));
+            }
+        }
+    }
+
+    #[test]
+    fn santa_stops_for_a_present() {
+        let (r, n) = hunted(1, Some(Item::Present), |r, p, s| Controls { item: s > 0.0, brake: s > 0.0 && s < 0.05, drift: false, ..steady(r, p) });
+        assert_eq!(n, Note::SantaPresent(0));
+        assert_eq!(r.racers[0].caught, 0);
+        assert!(r.traps.is_empty(), "he took it");
+    }
+
     #[test]
     fn santa_catches_the_leader() {
         let mut r = Race::new(Track::frozen_lake(), None, 5);
@@ -1182,7 +1506,7 @@ mod balance {
         sum.iter().map(|&s| s as f32 / runs as f32).collect()
     }
 
-    // Slow (40 races per course) and sensitive to floating-point results,
+    // Slow (160 races per course) and sensitive to floating-point results,
     // which differ in their last digits between systems: on GitHub's Ubuntu
     // 22.04 builders Pip averaged 2.8 on Candy Cane Forest, just past the
     // bound, while it passes here. A balance check to run by hand
@@ -1191,15 +1515,21 @@ mod balance {
     #[ignore = "balance check: cargo test --release -- --ignored"]
     fn no_ride_runs_away_with_it() {
         // the field averages the middle place; nobody should be far off over
-        // many races (at 40 races, luck alone moves a racer about half a
+        // many races (at 40 races, luck alone moved a racer about half a
         // place)
         let mid = (ROSTER.len() as f32 + 1.0) / 2.0;
-        for (name, make) in crate::track::courses() {
-            let avg = average_places(make, 40);
-            for (i, a) in avg.iter().enumerate() {
-                assert!((a - mid).abs() < 1.6, "{name}: {} averages {a:.1}", ROSTER[i].name);
-            }
+        // each course on its own thread
+        let names: Vec<&str> = crate::track::courses().iter().map(|c| c.0).collect();
+        let averages: Vec<Vec<f32>> = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..names.len()).map(|c| s.spawn(move || average_places(&crate::track::courses()[c].1, 160))).collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        let mut off = Vec::new();
+        for (name, avg) in names.iter().zip(&averages) {
+            eprintln!("{name:<20} {}", avg.iter().enumerate().map(|(i, a)| format!("{} {a:.1}", ROSTER[i].name)).collect::<Vec<_>>().join("  "));
+            off.extend(avg.iter().enumerate().filter(|(_, a)| (*a - mid).abs() >= 1.6).map(|(i, a)| format!("{name}: {} averages {a:.1}", ROSTER[i].name)));
         }
+        assert!(off.is_empty(), "{off:?}");
     }
 
     #[test]

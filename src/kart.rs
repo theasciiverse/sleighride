@@ -286,7 +286,7 @@ impl Kart {
     }
 
     /// Follow the ground, or fly and fall.
-    fn vertical(&mut self, track: &Track) {
+    pub(crate) fn vertical(&mut self, track: &Track) {
         let ground = track.height(self.x, self.y);
         if self.air {
             self.vz -= GRAVITY * DT;

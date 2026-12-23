@@ -88,7 +88,7 @@ fn main() -> io::Result<()> {
         // ...or "k": for the Yule Cat just ahead ("K": mid-pounce)
         let wait_cat = secs_arg.ends_with('k') || secs_arg.ends_with('K');
         let pounce = secs_arg.ends_with('K');
-        let (cols, rows, secs) = (get(2).parse().unwrap_or(160), get(3).parse().unwrap_or(48), secs_arg.trim_end_matches(['d', 'a', 'c', 'i', 't', 'p', 'k', 'K']).parse().unwrap_or(10.0));
+        let (cols, rows, secs) = (get(2).parse().unwrap_or(160), get(3).parse().unwrap_or(48), secs_arg.trim_end_matches(['l', 'L', 'd', 'a', 'c', 'i', 't', 'p', 'k', 'K']).parse().unwrap_or(10.0));
         let mut g = Game::new(start, course, pick, 1);
         if args.iter().any(|a| a == "--courses") {
             g.phase = Phase::Course;
@@ -113,6 +113,10 @@ fn main() -> io::Result<()> {
             g.run_auto(DT);
         }
         while wait_inlet && g.race.clock < 600.0 && !g.race.track.inlets.iter().any(|&(s0, _)| (s0 + g.race.track.len() - g.race.racers[me].idx) % g.race.track.len() < std::env::var("SLEIGHRIDE_INLET_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(45)) {
+            g.run_auto(DT);
+        }
+        // ..."l": for Santa taking aim at the racer ("L": coming at them)
+        while (secs_arg.ends_with('l') || secs_arg.ends_with('L')) && g.race.santa.lit(me) != Some(secs_arg.ends_with('L')) && g.race.clock < 600.0 {
             g.run_auto(DT);
         }
         while wait_clip && !(g.race.racers[me].clipped > 0.0 && g.race.racers[me].clipped < race::CLIP_TIME - 0.2) && g.race.clock < 600.0 {

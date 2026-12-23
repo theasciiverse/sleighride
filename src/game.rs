@@ -885,6 +885,8 @@ impl Game {
                 Note::Kiss(_, b) => (Sfx::Smooch, if b == me { None } else { Some(pos(b)) }),
                 Note::Hit(i, _) if i != me => (Sfx::Hit, Some(pos(i))),
                 Note::SantaComing => (Sfx::Horn, None),
+                Note::SantaMissed(i) if i == me => (Sfx::Trick, None),
+                Note::SantaPresent(i) => (Sfx::Chime, if i == me { None } else { Some(pos(i)) }),
                 Note::SantaCaught(i) => (Sfx::Whack, if i == me { None } else { Some(pos(i)) }),
                 Note::Finished(i) if i == me => (Sfx::Finish, None),
                 Note::Twister(i) => (Sfx::Launch, if i == me { None } else { Some(pos(i)) }),
@@ -920,7 +922,9 @@ impl Game {
                     let text = if self.race.santa.visits <= 1 { "SANTA'S AWAKE!" } else { "SANTA'S BACK!" };
                     self.flash = Some((text.into(), 2.0, SANTA_COLOUR));
                 }
-                // Santa says it himself, in a speech bubble as he rolls past
+                Note::SantaMissed(i) if i == me && playing => self.flash = Some(("HE MISSED YOU!".into(), 1.4, (120, 240, 170))),
+                Note::SantaPresent(i) if i == me && playing => self.flash = Some(("SANTA STOPPED|FOR THE PRESENT!".into(), 1.8, (120, 240, 170))),
+                // when he catches someone Santa says it himself, in a speech bubble as he rolls past
                 Note::Kiss(a, b) if (a == me || b == me) && playing => self.flash = Some(("SMOOCH!".into(), 1.0, (255, 110, 160))),
                 Note::Got(i, item) if i == me && playing => log::info!("got {item:?}"),
                 _ => {}
@@ -1281,6 +1285,8 @@ impl Game {
             Some(pick("Hold A to go", "Hold Up to go", "Press Up to go"))
         } else if c.powder > 0.7 {
             Some("Deep snow is slow: steer back onto the road")
+        } else if r.santa.lit(self.me()).is_some() {
+            Some("Swerve out of the headlights when they turn red: he can't brake")
         } else if r.santa.active && r.santa.visits <= 1 {
             Some("Santa is after whoever is in the lead")
         } else if p.item.is_some() && p.roulette <= 0.0 && !c.used_item {
@@ -1367,11 +1373,9 @@ impl Game {
         } else if r.time() < 0.8 {
             big_text(cv, "GO!", ch * 2 / 5, big * 2, (90, 230, 120));
         } else if p.finished.is_some() {
-            big_text(cv, "FINISH", ch / 4, big + 1, (255, 210, 80));
+            big_text(cv, "FINISH", (ch / 4).max(item_box_px(cv.h) + 4 + 4 * (big + 1)), big + 1, (255, 210, 80));
         } else if p.wrong_way > 0.8 && (r.clock * 3.0) as i32 % 2 == 0 {
             big_text(cv, "WRONG WAY", ch / 4, big, (240, 80, 70));
-        } else if r.santa.active && r.santa.target == Some(me) && self.flash.is_none() && (r.clock * 2.5) as i32 % 2 == 0 {
-            big_text(cv, "SANTA'S AFTER YOU!", ch / 4, big, SANTA_COLOUR);
         } else if p.lap == LAPS && r.lap_time(me) < 2.0 && !p.lap_times.is_empty() {
             big_text(cv, "FINAL LAP", ch / 4, big, (255, 210, 80));
         }
@@ -1467,7 +1471,7 @@ impl Game {
         if r.santa.active {
             let d = (r.santa.kart.x - k.x).hypot(r.santa.kart.y - k.y) * 0.5;
             let who = r.santa.target.map_or("", |t| ROSTER[r.racers[t].who].name);
-            let l = format!(" SANTA {d:.0} m away, after {who} ");
+            let l = if who.is_empty() { format!(" SANTA {d:.0} m away ") } else { format!(" SANTA {d:.0} m away, after {who} ") };
             put_text(buf, area.width.saturating_sub(l.len() as u16) / 2, area.height.saturating_sub(1), &l, Style::default().fg(Color::Rgb(255, 230, 230)).bg(Color::Rgb(150, 20, 30)).add_modifier(Modifier::BOLD));
         }
         let mw = (area.width / 6).clamp(10, 28);
@@ -1518,10 +1522,16 @@ impl Game {
                     lines.push(format!("Record  {} by {}", fmt_time(b.time), b.racer));
                 }
                 lines.push(String::new());
-                lines.push(match p.caught {
-                    0 => "Santa never caught you.".to_string(),
-                    1 => "Santa caught you once.".to_string(),
-                    n => format!("Santa caught you {n} times."),
+                let times = |n: u8| match n {
+                    1 => "once".to_string(),
+                    2 => "twice".to_string(),
+                    n => format!("{n} times"),
+                };
+                lines.push(match (p.caught, p.dodged) {
+                    (0, 0) => "Santa never caught you.".to_string(),
+                    (0, d) => format!("Santa never caught you: you dodged him {}!", times(d)),
+                    (c, 0) => format!("Santa caught you {}.", times(c)),
+                    (c, d) => format!("Santa caught you {}; you dodged him {}.", times(c), times(d)),
                 });
                 lines.push(santa_says(p.place, p.caught).to_string());
                 lines.push(String::new());
@@ -1918,7 +1928,10 @@ fn draw_help(buf: &mut Buffer, area: Rect, input: &Input) {
         "tinsel that chases the racer ahead, a peppermint boost, and",
         "mistletoe: hold it out and whoever comes close gets kissed.",
         "",
-        "From lap 2 Santa comes after the leader in his snowplough.",
+        "From lap 2 Santa comes after the leader in his snowplough. When his",
+        "headlights turn red, swerve out of them (in a bend, to the outside):",
+        "he can't brake.",
+        "Or drop a present behind you: he always stops for a present.",
         "Holes in the ice: steer round. Crevasses: hit the ramp fast and fly.",
         "Conveyor belts carry you faster. Watch for shadows: presents incoming.",
         "",
@@ -1970,6 +1983,16 @@ mod tests {
         term.draw(|f| g.draw(f, input)).unwrap();
         let buf = term.backend().buffer().clone();
         buf.content().iter().map(|c| c.symbol().to_string()).collect::<Vec<_>>().chunks(cols as usize).map(|r| r.concat()).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn the_bottom_bar_says_how_close_santa_is() {
+        let input = Input::new(false);
+        let mut g = Game::new(Phase::Race, 0, 0, 1);
+        g.run_auto(5.0);
+        g.race.santa.active = true;
+        g.race.santa.target = Some(g.me());
+        assert!(screen_text_at(&g, &input, 80, 24).contains("m away, after Bob"));
     }
 
     #[test]

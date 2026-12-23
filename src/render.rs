@@ -15,7 +15,7 @@
 
 use crate::kart::Kart;
 use crate::model::{Model, Pose, Ride, FRAMES, VOX};
-use crate::race::{Race, Racer, ShotKind};
+use crate::race::{Outcome, Race, Racer, ShotKind};
 use crate::roster::ROSTER;
 use crate::track::Theme;
 use std::sync::OnceLock;
@@ -454,7 +454,49 @@ fn lake(th: &Theme, x: f32, y: f32) -> Rgb {
 }
 
 /// The ground, column by column, front to back.
-fn terrain(cv: &mut Canvas, v: &View, cam: &Camera, track: &Track) {
+/// The strip of road in Santa's headlights while he takes aim, so whoever
+/// he is after can see the line he will come down (the camera looks ahead,
+/// and he comes from behind).
+struct Beam {
+    /// Where on the lap it starts, and how far right of the middle it lies.
+    from: usize,
+    line: f32,
+    /// How strongly it shows; and he has picked his line: it won't move now.
+    glow: f32,
+    locked: bool,
+}
+
+/// How far up the road his headlights reach.
+const BEAM: usize = 110;
+
+impl Beam {
+    fn of(r: &Race, time: f32) -> Option<Beam> {
+        let s = &r.santa;
+        let locked = s.target.and_then(|t| s.lit(t))?;
+        let glow = if locked { 0.62 + 0.18 * (time * 22.0).sin() } else { 0.42 };
+        Some(Beam { from: s.idx, line: s.line, glow, locked })
+    }
+
+    fn light(&self, track: &Track, x: f32, y: f32, c: Rgb) -> Rgb {
+        let Some((i, d, side)) = track.probe(x, y) else { return c };
+        let along = (i + track.len() - self.from) % track.len();
+        let off = (side - self.line).abs();
+        if along > BEAM || d > track.half + 6.0 || off > crate::race::SANTA_REACH {
+            return c;
+        }
+        let fade = ((BEAM - along) as f32 / 30.0).min(1.0);
+        let edge = off > crate::race::SANTA_REACH - 0.8;
+        let lamp = match (self.locked, edge) {
+            (true, true) => (255, 40, 40),
+            (true, false) => (255, 120, 70),
+            (false, true) => (255, 170, 40),
+            (false, false) => (255, 232, 140),
+        };
+        mix(c, lamp, (self.glow + if edge { 0.25 } else { 0.0 }) * fade)
+    }
+}
+
+fn terrain(cv: &mut Canvas, v: &View, cam: &Camera, track: &Track, beam: Option<&Beam>) {
     let (c, s) = (cam.angle.cos(), cam.angle.sin());
     let haze = v.haze;
     let (w, h) = (cv.w, cv.h);
@@ -485,6 +527,7 @@ fn terrain(cv: &mut Canvas, v: &View, cam: &Camera, track: &Track) {
                     let k = ((py as f32 + 0.5 - sy) / (ybuf - sy).max(1e-3)).clamp(0.0, 1.0);
                     let (px, pz, pt, pl) = (wx + (qx - wx) * k, wy + (qy - wy) * k, t + (qt - t) * k, lum + (ql - lum) * k);
                     let base = ground_colour(track, px, pz);
+                    let base = beam.map_or(base, |b| b.light(track, px, pz, base));
                     let lit = (scale_rgb(base, pl), pt);
                     let fog = (lit.1 / v.far).min(1.0).powf(1.6);
                     let i = py as usize * w + col;
@@ -1221,7 +1264,7 @@ pub fn draw_scene(cv: &mut Canvas, s: &Scene) {
             *p = mix(*p, haze, bliz * 0.75);
         }
     }
-    terrain(cv, &v, &s.cam, &r.track);
+    terrain(cv, &v, &s.cam, &r.track, Beam::of(r, s.time).as_ref());
     // everything standing in the world, drawn far to near
     let mut things: Vec<(f32, f32, f32, Thing)> = Vec::new();
     let depth = |x: f32, y: f32| (x - s.cam.x) * s.cam.angle.cos() + (y - s.cam.y) * s.cam.angle.sin();
@@ -1544,10 +1587,15 @@ pub fn draw_scene(cv: &mut Canvas, s: &Scene) {
     if bliz > 0.0 {
         driving_snow(cv, &s.cam, r.weather.wind, bliz, s.time);
     }
-    // Santa tells whoever he caught, over everything, as he rolls past
-    if let (Some((x, y)), Some(caught)) = (santa_top.filter(|_| r.santa.shouting()), r.santa.victim) {
-        let name = crate::roster::ROSTER[r.racers[caught].who].name.to_uppercase();
-        let shout = if r.player() == Some(caught) { "YOU'RE ON THE|NAUGHTY LIST!".to_string() } else { format!("{name}!|YOU'RE ON THE|NAUGHTY LIST!") };
+    // Santa has his say, over everything, as he rolls past
+    if let (Some((x, y)), Some(who)) = (santa_top.filter(|_| r.santa.shouting()), r.santa.victim) {
+        let name = crate::roster::ROSTER[r.racers[who].who].name.to_uppercase();
+        let shout = match r.santa.outcome {
+            Outcome::Caught if r.player() == Some(who) => "YOU'RE ON THE|NAUGHTY LIST!".to_string(),
+            Outcome::Caught => format!("{name}!|YOU'RE ON THE|NAUGHTY LIST!"),
+            Outcome::Missed => "WHOA! WHO TOOK|THE BRAKES?".to_string(),
+            Outcome::Present => "OOH! FOR ME?".to_string(),
+        };
         speech(cv, &shout, x, y);
     }
 }

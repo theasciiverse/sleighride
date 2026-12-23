@@ -12,7 +12,8 @@ toboggan, racing skis, the straw Yule goat and Befana's broomstick. Race them
 round ten courses of ice, eggnog, candy canes and gingerbread, drift until
 your sparks burn aurora, fly off the kickers, and mind the penguins. From lap
 two Santa comes after the leader in the snowplough, and he is not happy.
-Can you win without getting caught?
+When his headlights turn red, swerve: he can't brake. Or drop a present behind
+you; he always stops for a present. Can you win without getting caught?
 
 ## The cups
 

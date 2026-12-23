@@ -38,7 +38,7 @@ fn wrap(mut a: f32) -> f32 {
 
 /// Steer at a point on the line `offset` right of the centreline,
 /// sliding the long bends.
-fn follow(r: &Race, x: f32, y: f32, heading: f32, speed: f32, drift: i8, idx: usize, offset: f32) -> Controls {
+pub fn follow(r: &Race, x: f32, y: f32, heading: f32, speed: f32, drift: i8, idx: usize, offset: f32) -> Controls {
     let look = 10 + (speed.max(0.0) * 0.35) as isize;
     let ti = r.track.ahead(idx, look);
     let (tx, ty) = r.track.pts[ti];
@@ -126,6 +126,10 @@ pub fn drive(r: &Race, i: usize) -> Controls {
             break;
         }
     }
+    // Santa is coming down his line: out of it, to the side with more road
+    if r.santa.lit(i) == Some(true) && r.nerve(i) {
+        offset = if r.santa.line > 0.0 { r.santa.line - 9.0 } else { r.santa.line + 9.0 };
+    }
     let mut c = follow(r, k.x, k.y, k.heading, k.speed, k.drift, me.idx, offset.clamp(-10.0, 10.0));
     // and swerve from anything right on the path just ahead
     // (Befana dodges holes too: skimming over one still costs her)
@@ -182,7 +186,8 @@ pub fn drive(r: &Race, i: usize) -> Controls {
     c.item = match item {
         Item::Snowball => near(1.0, 5.0, 45.0) || jitter && me.place > 3,
         Item::Present if me.place == 1 => {
-            if near(-1.0, 2.0, 30.0) {
+            // something for whoever is behind, or for Santa
+            if near(-1.0, 2.0, 30.0) || r.santa.lit(i).is_some() {
                 c.brake = true;
                 true
             } else {
@@ -201,27 +206,19 @@ pub fn drive(r: &Race, i: usize) -> Controls {
     c
 }
 
-/// Santa: follow the road at full tilt, then go straight for the target.
-pub fn drive_santa(r: &Race, target: usize) -> Controls {
+/// Santa: along the road at full tilt, on the line he is aiming down.
+pub fn drive_santa(r: &Race) -> Controls {
     let s = &r.santa.kart;
-    let t = &r.racers[target].kart;
-    let d = (t.x - s.x).hypot(t.y - s.y);
-    if d < 45.0 {
-        // aim a little ahead of where the target is going
-        let lead = d / 80.0;
-        let (ax, ay) = (t.x + t.travel.cos() * t.speed * lead, t.y + t.travel.sin() * t.speed * lead);
-        let err = wrap((ay - s.y).atan2(ax - s.x) - s.heading);
-        return Controls { steer: (err * 3.5).clamp(-1.0, 1.0), gas: true, ..Default::default() };
-    }
-    let mut c = follow(r, s.x, s.y, s.heading, s.speed, 0, r.santa.idx, 0.0);
+    let mut c = follow(r, s.x, s.y, s.heading, s.speed, 0, r.santa.idx, r.santa.line);
     c.drift = false;
     c
 }
 
-/// Santa after a catch: on along the road a lane over, at `cruise`.
-pub fn drive_santa_on(r: &Race, cruise: f32) -> Controls {
+/// Santa when he's done: on along the road at `cruise`, `offset` right of
+/// the middle.
+pub fn drive_santa_on(r: &Race, cruise: f32, offset: f32) -> Controls {
     let s = &r.santa.kart;
-    let mut c = follow(r, s.x, s.y, s.heading, s.speed, 0, r.santa.idx, 6.0);
+    let mut c = follow(r, s.x, s.y, s.heading, s.speed, 0, r.santa.idx, offset);
     c.drift = false;
     c.gas = s.speed < cruise;
     c.brake = s.speed > cruise + 8.0;

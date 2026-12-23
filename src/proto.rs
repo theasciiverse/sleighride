@@ -16,7 +16,7 @@ use crate::roster::ROSTER;
 use serde::{Deserialize, Serialize};
 
 /// Bumped on any incompatible change; the host rejects mismatched guests.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// Who is in: (seat id, name, racer). Seat 0 is the host.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
