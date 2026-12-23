@@ -2284,6 +2284,31 @@ mod tests {
             assert!(text.contains(&format!("SUGAR CUP {}/3", i + 1)) && text.contains("Anna"), "{text}");
             // the race goes on whatever the host has open
             if i == 0 {
+                // and anyone who tries to join it is told why they can't
+                let addr = match p.host.link.as_deref() {
+                    Some(Link::Host(h)) => h.id.as_ref().unwrap().parse::<iroh::EndpointId>().unwrap(),
+                    _ => unreachable!(),
+                };
+                let mut late = Game::new(Phase::Title, 0, 0, 1);
+                late.browse(None);
+                let t = Instant::now();
+                let found = loop {
+                    assert!(t.elapsed().as_secs() < 10, "the late one never found the race");
+                    late.tick(&mut Input::new(true));
+                    if let Some(Link::Browse(b)) = late.link.as_deref() {
+                        if let Some(f) = b.found.iter().find(|f| f.beacon.id == addr) {
+                            break f.addr();
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                };
+                late.join(found);
+                let late = std::cell::RefCell::new(late);
+                p.until("the late one being turned away", |_, _| {
+                    late.borrow_mut().tick(&mut Input::new(true));
+                    late.borrow().notice.is_some()
+                });
+                assert_eq!(late.borrow().notice.as_deref(), Some("a race is on; join when it ends"));
                 p.host_press(Cmd::Back);
                 let at = p.host.race.clock;
                 p.until("the race going on", |h, _| h.race.clock > at + 1.0);

@@ -225,6 +225,8 @@ async fn serve_client(incoming: iroh::endpoint::Incoming, id: ClientId, clients:
             }
         }
         let _ = send.finish();
+        // turned away: time for the reason to arrive before the line drops
+        tokio::time::sleep(Duration::from_millis(300)).await;
     };
     tokio::select! {
         _ = reader => {}
