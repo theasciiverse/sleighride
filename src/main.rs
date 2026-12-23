@@ -28,7 +28,7 @@ use input::Input;
 use kart::DT;
 use ratatui::crossterm::event::{self, Event, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
 use ratatui::crossterm::execute;
-use ratatui::crossterm::terminal::supports_keyboard_enhancement;
+use ratatui::crossterm::terminal::{supports_keyboard_enhancement, BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,7 @@ fn main() -> io::Result<()> {
              --join                      look for races on the local network\n\
              --join ID                   join a host by its iroh id (works across the internet)\n\
              --name NAME                 your name in network races\n\
+             --fps N                     draw at most N frames a second, 10 to 60 (default: what fits)\n\
              --shot FILE COLS ROWS SECS  write a PPM of the attract race after SECS\n\
              \x20                           (SECS ending in d: then wait for a gold drift)"
         );
@@ -166,6 +167,7 @@ fn main() -> io::Result<()> {
         audio.toggle_music();
     }
     log::info!("audio available {} muted {}", audio.available(), audio.muted);
+    let fps = args.iter().position(|a| a == "--fps").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<u32>().ok());
     let mut terminal = ratatui::init();
     let kitty = supports_keyboard_enhancement().unwrap_or(false);
     if kitty {
@@ -204,7 +206,7 @@ fn main() -> io::Result<()> {
             None => game.browse(None),
         }
     }
-    let result = run(&mut terminal, &mut game, &mut input, &mut audio);
+    let result = run(&mut terminal, &mut game, &mut input, &mut audio, fps);
     if kitty {
         let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
     }
@@ -212,28 +214,15 @@ fn main() -> io::Result<()> {
     result
 }
 
-fn run(terminal: &mut ratatui::DefaultTerminal, game: &mut Game, input: &mut Input, audio: &mut audio::Audio) -> io::Result<()> {
-    let mut last = Instant::now();
-    let mut acc = 0.0f32;
+fn run(terminal: &mut ratatui::DefaultTerminal, game: &mut Game, input: &mut Input, audio: &mut audio::Audio, fps: Option<u32>) -> io::Result<()> {
+    let mut pace = Pace::new(fps);
+    let mut next = Instant::now();
     let mut snapshot = Instant::now();
     loop {
         let frame_start = Instant::now();
         input.poll_pad();
-        while event::poll(Duration::ZERO)? {
-            match event::read()? {
-                Event::Key(k) => {
-                    log::debug!("key {:?} {:?} {:?}", k.code, k.kind, k.modifiers);
-                    input.on_key(k, Instant::now());
-                }
-                Event::Resize(w, h) => log::info!("resize {w}x{h}"),
-                _ => {}
-            }
-        }
-        let now = Instant::now();
-        acc += now.duration_since(last).as_secs_f32().min(0.1);
-        last = now;
-        while acc >= DT {
-            acc -= DT;
+        read_events(input, Duration::ZERO)?;
+        for _ in 0..pace.steps {
             game.tick(input);
             if game.exit {
                 return Ok(());
@@ -261,15 +250,106 @@ fn run(terminal: &mut ratatui::DefaultTerminal, game: &mut Game, input: &mut Inp
         if std::mem::take(&mut input.repaint) {
             terminal.clear()?;
         }
+        // a whole frame at once, so the terminal never shows half of one
+        // (those that don't know the sequence ignore it)
+        execute!(io::stdout(), BeginSynchronizedUpdate)?;
         terminal.draw(|f| game.draw(f, input))?;
+        execute!(io::stdout(), EndSynchronizedUpdate)?;
         if snapshot.elapsed() >= SNAPSHOT_EVERY {
             snapshot = Instant::now();
             game.snapshot();
         }
-        let spent = frame_start.elapsed();
-        if spent < FRAME {
-            // wait for input or the next frame, whichever comes first
-            let _ = event::poll(FRAME - spent)?;
+        pace.judge(frame_start.elapsed());
+        next += FRAME * pace.steps;
+        let now = Instant::now();
+        if now > next + FRAME * 6 {
+            // held up for long (a suspended laptop): carry on from here
+            next = now;
         }
+        // wait out the frame; a key pressed meanwhile must not cut it short
+        loop {
+            let left = next.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            read_events(input, left)?;
+        }
+    }
+}
+
+/// Take in what has been typed, waiting up to `wait` for the first of it.
+fn read_events(input: &mut Input, wait: Duration) -> io::Result<()> {
+    let mut wait = wait;
+    while event::poll(wait)? {
+        wait = Duration::ZERO;
+        match event::read()? {
+            Event::Key(k) => {
+                log::debug!("key {:?} {:?} {:?}", k.code, k.kind, k.modifiers);
+                input.on_key(k, Instant::now());
+            }
+            Event::Resize(w, h) => log::info!("resize {w}x{h}"),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// At the very slowest, ten frames a second.
+const MOST_STEPS: u32 = 6;
+
+/// How many steps of the race go by per frame drawn: always the same
+/// number, so everything moves evenly. A big window can take longer to draw
+/// than one step lasts; then it is a steady 30 or 20 frames a second rather
+/// than 60 with hiccups, and the race still runs at full speed.
+struct Pace {
+    steps: u32,
+    /// Set by --fps: never fewer steps than this.
+    least: u32,
+    /// What a frame costs lately, in steps, smoothed.
+    cost: f32,
+    /// Frames since the last change.
+    since: u32,
+}
+
+impl Pace {
+    fn new(fps: Option<u32>) -> Pace {
+        let least = fps.map_or(1, |f| (60 / f.max(1)).clamp(1, MOST_STEPS));
+        Pace { steps: least, least, cost: 0.0, since: 0 }
+    }
+
+    fn judge(&mut self, spent: Duration) {
+        let cost = spent.as_secs_f32() / FRAME.as_secs_f32();
+        self.cost += (cost - self.cost) * 0.1;
+        self.since += 1;
+        // quick to give way, slow and sure to speed up again, or it would
+        // flit between the two
+        let slower = self.steps < MOST_STEPS && self.since > 15 && self.cost > self.steps as f32 * 0.8;
+        let faster = self.steps > self.least && self.since > 300 && self.cost < (self.steps - 1) as f32 * 0.5;
+        if slower || faster {
+            self.steps = if slower { self.steps + 1 } else { self.steps - 1 };
+            self.since = 0;
+            log::info!("drawing at {} frames a second (a frame costs {:.1} ms)", 60 / self.steps, self.cost * FRAME.as_secs_f32() * 1000.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pace_settles_and_stays() {
+        for (ms, steps) in [(5.0f32, 1), (12.0, 1), (18.0, 2), (30.0, 3), (90.0, 6)] {
+            let mut p = Pace::new(None);
+            let mut changes = 0;
+            for i in 0..3000 {
+                let was = p.steps;
+                // a bit uneven, as frames are
+                p.judge(Duration::from_secs_f32(ms * (1.0 + 0.2 * (i as f32 * 1.7).sin()) / 1000.0));
+                changes += (p.steps != was) as u32;
+            }
+            assert_eq!((p.steps, changes), (steps, steps - 1), "{ms} ms");
+        }
+        assert_eq!(Pace::new(Some(30)).steps, 2);
     }
 }

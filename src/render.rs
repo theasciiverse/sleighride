@@ -507,37 +507,65 @@ fn terrain(cv: &mut Canvas, v: &View, cam: &Camera, track: &Track, beam: Option<
     }
     // the sun, low in the south-west: slopes facing it are lit
     let (lx, ly, lz) = (-0.45f32, 0.55, 0.7);
-    for col in 0..w {
-        let a = (col as f32 + 0.5 - v.w / 2.0) / v.f;
-        let mut ybuf = h as f32;
-        let mut t = 2.0f32;
-        let mut prev: Option<(f32, f32, f32, f32)> = None;
-        while t < v.far * 1.2 && ybuf > 0.0 {
-            let (wx, wy) = (cam.x + c * t - s * a * t, cam.y + s * t + c * a * t);
-            let ht = track.height(wx, wy);
-            let sy = v.hz + (v.eye - ht) * v.f / t;
-            // light by the slope here
-            let (gx, gy) = (track.height(wx + 1.0, wy) - track.height(wx - 1.0, wy), track.height(wx, wy + 1.0) - track.height(wx, wy - 1.0));
-            let lum = ((-gx * 0.5 * lx - gy * 0.5 * ly + lz) / ((gx * gx + gy * gy) * 0.25 + 1.0).sqrt() / lz).clamp(0.55, 1.3);
-            if sy < ybuf {
-                let (p0, p1) = (sy.ceil().max(0.0) as i32, (ybuf.ceil() as i32).min(h as i32));
-                let (qx, qy, qt, ql) = prev.unwrap_or((wx, wy, t, lum));
-                for py in p0..p1 {
-                    // between this sample (far) and the last one (near)
-                    let k = ((py as f32 + 0.5 - sy) / (ybuf - sy).max(1e-3)).clamp(0.0, 1.0);
-                    let (px, pz, pt, pl) = (wx + (qx - wx) * k, wy + (qy - wy) * k, t + (qt - t) * k, lum + (ql - lum) * k);
-                    let base = ground_colour(track, px, pz);
-                    let base = beam.map_or(base, |b| b.light(track, px, pz, base));
-                    let lit = (scale_rgb(base, pl), pt);
-                    let fog = (lit.1 / v.far).min(1.0).powf(1.6);
-                    let i = py as usize * w + col;
-                    cv.px[i] = mix(lit.0, haze, fog);
-                    cv.depth[i] = pt;
+    // the slowest part of a frame by far: a strip of columns per core
+    let strips = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(w / 24 + 1);
+    let belt = BELT_T.with(|b| b.get());
+    let done: Vec<(usize, usize, Vec<Rgb>, Vec<f32>)> = std::thread::scope(|sc| {
+        let work: Vec<_> = (0..strips)
+            .map(|k| {
+                let (from, to) = (w * k / strips, w * (k + 1) / strips);
+                sc.spawn(move || {
+                    BELT_T.with(|b| b.set(belt));
+                    let n = to - from;
+                    let (mut strip, mut depth) = (vec![haze; n * h], vec![f32::INFINITY; n * h]);
+                    for col in from..to {
+                        let a = (col as f32 + 0.5 - v.w / 2.0) / v.f;
+                        let mut ybuf = h as f32;
+                        let mut t = 2.0f32;
+                        let mut prev: Option<(f32, f32, f32, f32)> = None;
+                        while t < v.far * 1.2 && ybuf > 0.0 {
+                            let (wx, wy) = (cam.x + c * t - s * a * t, cam.y + s * t + c * a * t);
+                            let ht = track.height(wx, wy);
+                            let sy = v.hz + (v.eye - ht) * v.f / t;
+                            // light by the slope here
+                            let (gx, gy) = (track.height(wx + 1.0, wy) - track.height(wx - 1.0, wy), track.height(wx, wy + 1.0) - track.height(wx, wy - 1.0));
+                            let lum = ((-gx * 0.5 * lx - gy * 0.5 * ly + lz) / ((gx * gx + gy * gy) * 0.25 + 1.0).sqrt() / lz).clamp(0.55, 1.3);
+                            if sy < ybuf {
+                                let (p0, p1) = (sy.ceil().max(0.0) as i32, (ybuf.ceil() as i32).min(h as i32));
+                                let (qx, qy, qt, ql) = prev.unwrap_or((wx, wy, t, lum));
+                                for py in p0..p1 {
+                                    // between this sample (far) and the last one (near)
+                                    let k = ((py as f32 + 0.5 - sy) / (ybuf - sy).max(1e-3)).clamp(0.0, 1.0);
+                                    let (px, pz, pt, pl) = (wx + (qx - wx) * k, wy + (qy - wy) * k, t + (qt - t) * k, lum + (ql - lum) * k);
+                                    let base = ground_colour(track, px, pz);
+                                    let base = beam.map_or(base, |b| b.light(track, px, pz, base));
+                                    let lit = (scale_rgb(base, pl), pt);
+                                    let fog = (lit.1 / v.far).min(1.0).powf(1.6);
+                                    let i = py as usize * n + col - from;
+                                    strip[i] = mix(lit.0, haze, fog);
+                                    depth[i] = pt;
+                                }
+                                ybuf = sy;
+                            }
+                            prev = Some((wx, wy, t, lum));
+                            t += 0.3 + t * 0.012;
+                        }
+                    }
+                    (from, n, strip, depth)
+                })
+            })
+            .collect();
+        work.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    for (from, n, strip, depth) in done {
+        for y in 0..h {
+            for x in 0..n {
+                // only what the ground covers: the rest is sky and haze
+                if depth[y * n + x].is_finite() {
+                    cv.px[y * w + from + x] = strip[y * n + x];
+                    cv.depth[y * w + from + x] = depth[y * n + x];
                 }
-                ybuf = sy;
             }
-            prev = Some((wx, wy, t, lum));
-            t += 0.3 + t * 0.012;
         }
     }
 }

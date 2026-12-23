@@ -129,6 +129,12 @@ Playable (2026-10-05): two courses, six racers, items, Santa.
   releases a tapped key can't out-turn a bend, so there only the outside
   works; tested for held and tapped steering. `--shot ... 20l` / `20L`: Santa
   aiming / charging
+- Even frames (2026-12-23, David: "the screen jumps a bit"): a big window
+  took longer to draw than a frame lasts, so some frames moved the camera
+  one step and others two or three. Now every frame is the same number of
+  steps (`Pace` in main.rs: 60, 30, 20 ... 10 frames a second, whichever
+  fits; `--fps N` caps it), sent as one synchronized update, and a key press
+  no longer cuts a frame short. The ground is drawn on up to 8 cores
 - Nobody gets stuck (2026-12-23, `Race::keep_in`): a shove (a bump, Santa, the
   wind) could push a racer through the snowbank, where nothing brought them
   back, so some races never ended (about 1 in 14 on Thin Ice). They are now
