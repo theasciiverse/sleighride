@@ -12,6 +12,7 @@ use crate::kart::{Controls, Event, DT};
 use crate::model::{Model, Pose, FRAMES};
 use crate::race::{Item, Note, Race, COUNTDOWN, ITEMS, LAPS};
 use crate::render::{self, accent_style, big_text, big_text_at, big_width, panel_style, put_text, Camera, Canvas, Particle, Rgb, Scene};
+use crate::cup::{self, Run, CUPS};
 use crate::roster::{ROSTER, SANTA_COLOUR};
 use crate::save::{Kind, Save, Verdict};
 use crate::track::{courses, Surface};
@@ -56,6 +57,10 @@ pub enum Phase {
     Story,
     /// Choose your racer.
     Select,
+    /// Choosing a cup, or a single race.
+    Cup,
+    /// The points between a cup's races, and the podium after the last.
+    Standings,
     /// Choose the course, previewed live behind the page.
     Course,
     Race,
@@ -98,6 +103,24 @@ pub struct Game {
     pub save: Save,
     /// This race set a new best lap, a new best race.
     new_best: (bool, bool),
+    /// The cup being raced, if this isn't a single race.
+    run: Option<Run>,
+    /// The cup page's choice; one past the last cup is a single race.
+    cup_pick: usize,
+    /// The course last picked for a single race.
+    single: usize,
+    coach: Coach,
+}
+
+/// What a newcomer has done so far this race, for the hints.
+#[derive(Default)]
+struct Coach {
+    /// Seconds in deep snow, and seconds standing still, without a break.
+    powder: f32,
+    idle: f32,
+    drifted: bool,
+    got_item: bool,
+    used_item: bool,
 }
 
 pub fn fmt_time(t: f32) -> String {
@@ -172,7 +195,7 @@ impl Game {
         race.rival_pace = DIFFICULTY[level].1;
         let cam = Camera::behind(&race.racers[pick].kart);
         let birds = crate::birds::Birds::new(&race.track);
-        let mut g = Game { phase, course, pick, level, link: None, story_seen: false, sounds: Vec::new(), audio_cmds: Vec::new(), last_count: 4, last_laps: 0, birds, race, cam, particles: Vec::new(), paused: false, help: false, exit: false, flash: None, t: 0.0, seed: seed | 1, save: Save::default(), new_best: (false, false) };
+        let mut g = Game { phase, course, pick, level, link: None, story_seen: false, sounds: Vec::new(), audio_cmds: Vec::new(), last_count: 4, last_laps: 0, birds, race, cam, particles: Vec::new(), paused: false, help: false, exit: false, flash: None, t: 0.0, seed: seed | 1, save: Save::default(), new_best: (false, false), run: None, cup_pick: 0, single: course, coach: Coach::default() };
         if phase != Phase::Race {
             // start the attract race already under way
             for _ in 0..(8.0 / DT) as usize {
@@ -184,6 +207,12 @@ impl Game {
     }
 
     fn switch(&mut self, p: Phase, course: usize, input: &mut Input) {
+        if !matches!(p, Phase::Race | Phase::Standings) {
+            self.run = None;
+        }
+        if p == Phase::Course || p == Phase::Race && self.run.is_none() {
+            self.single = course;
+        }
         log::info!("phase {:?} -> {p:?} on {} as {}, {}", self.phase, courses()[course].0, ROSTER[self.pick].name, DIFFICULTY[self.level].0);
         let mut link = self.link.take();
         let humans = match link.as_deref_mut() {
@@ -208,11 +237,13 @@ impl Game {
         let sounds = std::mem::take(&mut self.sounds);
         let audio_cmds = std::mem::take(&mut self.audio_cmds);
         let save = std::mem::take(&mut self.save);
+        let (run, cup_pick, single) = (self.run.take(), self.cup_pick, self.single);
         *self = Game::build(p, course, pick, self.level, humans);
         self.story_seen = seen;
         self.sounds = sounds;
         self.audio_cmds = audio_cmds;
         self.save = save;
+        (self.run, self.cup_pick, self.single) = (run, cup_pick, single);
         self.link = link;
     }
 
@@ -220,11 +251,33 @@ impl Game {
     fn remember(&mut self) {
         let old = self.save.clone();
         self.save.racer = ROSTER[self.pick].name.into();
-        self.save.course = courses()[self.course].0.into();
+        self.save.course = courses()[self.single].0.into();
         self.save.rivals = DIFFICULTY[self.level].0.into();
         if self.save != old {
             self.save.store();
         }
+    }
+
+    /// To the cup page, with the course its choice starts on behind it.
+    fn cup_page(&mut self, pick: usize, input: &mut Input) {
+        self.cup_pick = pick % (CUPS.len() + 1);
+        let course = CUPS.get(self.cup_pick).map_or(self.single, |c| cup::course_index(c.courses[0]));
+        self.switch(Phase::Cup, course, input);
+    }
+
+    /// The player has seen a cup race's results: hand out the points and
+    /// show the standings.
+    fn score_race(&mut self) {
+        let Some(run) = &mut self.run else { return };
+        run.score(self.race.racers.iter().map(|r| (r.who, r.place)));
+        log::info!("{} after {} races: {:?}", run.cup().name, run.done, run.points);
+        let (over, name, place) = (run.over(), run.cup().name, run.place_of(self.pick));
+        if over {
+            self.save.cup_done(name, DIFFICULTY[self.level].0, place);
+            self.save.store();
+            self.sounds.push((if place <= 3 { Sfx::Fanfare } else { Sfx::Finish }, 1.0));
+        }
+        self.screen(Phase::Standings);
     }
 
     /// Hold the player's latest lap, and the race once it is over, against
@@ -328,13 +381,31 @@ impl Game {
                     self.screen(Phase::Select);
                 }
                 (Phase::Title, Cmd::Back) => self.exit = true,
-                (Phase::Select, Cmd::Confirm) => return self.switch(Phase::Course, self.course, input),
+                // network races are single races: the host picks each course
+                (Phase::Select, Cmd::Confirm) if self.link.is_some() => return self.switch(Phase::Course, self.single, input),
+                (Phase::Select, Cmd::Confirm) => return self.cup_page(self.cup_pick, input),
+                (Phase::Cup, Cmd::Left) => return self.cup_page(self.cup_pick + CUPS.len(), input),
+                (Phase::Cup, Cmd::Right) => return self.cup_page(self.cup_pick + 1, input),
+                (Phase::Cup, Cmd::Back) => self.screen(Phase::Select),
+                (Phase::Cup, Cmd::Confirm) if self.cup_pick < CUPS.len() => {
+                    let run = Run::new(self.cup_pick);
+                    let first = run.next_course().unwrap_or(0);
+                    self.run = Some(run);
+                    return self.switch(Phase::Race, first, input);
+                }
+                (Phase::Cup, Cmd::Confirm) => return self.switch(Phase::Course, self.single, input),
+                (Phase::Standings, Cmd::Confirm) => match self.run.as_ref().and_then(Run::next_course) {
+                    Some(next) => return self.switch(Phase::Race, next, input),
+                    None => return self.cup_page(self.cup_pick, input),
+                },
+                (Phase::Standings, Cmd::Back) => return self.switch(Phase::Title, self.course, input),
                 (Phase::Course, Cmd::Confirm) => return self.switch(Phase::Race, self.course, input),
-                (Phase::Course, Cmd::Back) => self.screen(Phase::Select),
+                (Phase::Course, Cmd::Back) if self.link.is_some() => self.screen(Phase::Select),
+                (Phase::Course, Cmd::Back) => return self.cup_page(CUPS.len(), input),
                 (Phase::Course, Cmd::Left) => return self.switch(Phase::Course, (self.course + n - 1) % n, input),
                 (Phase::Course, Cmd::Right) => return self.switch(Phase::Course, (self.course + 1) % n, input),
-                (Phase::Course | Phase::Title, Cmd::Up) => self.level = (self.level + 1).min(DIFFICULTY.len() - 1),
-                (Phase::Course | Phase::Title, Cmd::Down) => self.level = self.level.saturating_sub(1),
+                (Phase::Course | Phase::Cup | Phase::Title, Cmd::Up) => self.level = (self.level + 1).min(DIFFICULTY.len() - 1),
+                (Phase::Course | Phase::Cup | Phase::Title, Cmd::Down) => self.level = self.level.saturating_sub(1),
                 (Phase::Select, Cmd::Back) => self.screen(Phase::Title),
                 (Phase::Select, Cmd::Left) => {
                     self.pick = (self.pick + ROSTER.len() - 1) % ROSTER.len();
@@ -349,8 +420,14 @@ impl Game {
                 // after the finish Esc is the title, as the results card says
                 (Phase::Race, Cmd::Back) if self.player_done() => return self.switch(Phase::Title, self.course, input),
                 (Phase::Race, Cmd::Back) => self.paused = true,
+                // a cup race counts once it is run
+                (Phase::Race, Cmd::Restart) if self.run.is_some() && self.player_done() => {}
                 (Phase::Race, Cmd::Restart) => return self.switch(Phase::Race, self.course, input),
                 (Phase::Race, Cmd::Confirm) if self.paused => self.paused = false,
+                (Phase::Race, Cmd::Confirm) if self.player_done() && self.run.is_some() => {
+                    self.score_race();
+                    return;
+                }
                 // after the finish Enter goes on to the course page with the
                 // next course picked (Enter again races it); R races this
                 // one again (David, 2026-11-23: it used to restart the same
@@ -620,6 +697,16 @@ impl Game {
             self.flash = Some((text.into(), 1.2, col));
         }
         let notes = self.race.notes.clone();
+        if playing {
+            let r = &self.race.racers[me];
+            let c = &mut self.coach;
+            c.powder = if r.kart.surface == Surface::Powder { c.powder + DT } else { 0.0 };
+            let still = r.kart.speed.abs() < 4.0 && r.kart.stun <= 0.0 && !self.race.counting_down();
+            c.idle = if still { c.idle + DT } else { 0.0 };
+            c.drifted |= r.kart.drift != 0;
+            c.got_item |= r.item.is_some();
+            c.used_item |= notes.iter().any(|n| matches!(n, Note::Used(i, _) if *i == me));
+        }
         let quiet = if playing { 1.0 } else { 0.35 };
         for n in &notes {
             let pos = |i: usize| (self.race.racers[i].kart.x, self.race.racers[i].kart.y);
@@ -764,6 +851,8 @@ impl Game {
             Phase::Story => {}
             Phase::Select => self.draw_select_canvas(cv, big),
             Phase::Course => self.draw_course_canvas(cv, big),
+            Phase::Cup => self.draw_cup_canvas(cv, big),
+            Phase::Standings => self.draw_standings_canvas(cv, big),
             Phase::Race => self.draw_race_canvas(cv, big),
         }
     }
@@ -787,6 +876,8 @@ impl Game {
             Phase::Story => self.draw_story(buf, area),
             Phase::Select => self.draw_select_hud(buf, area),
             Phase::Course => self.draw_course_hud(buf, area),
+            Phase::Cup => self.draw_cup_hud(buf, area),
+            Phase::Standings => self.draw_standings_hud(buf, area),
             Phase::Race => self.draw_race_hud(buf, area, input),
         }
         if self.help {
@@ -861,7 +952,8 @@ impl Game {
         let c = &crate::course::all()[self.course.min(courses().len() - 1)];
         let (look, what) = (c.look, c.about);
         let y = course_lines(h as i32).max(0) as u16;
-        centre(buf, y, &format!(" {look} "), panel_style());
+        let belongs = cup::of_course(c.name).map_or(String::new(), |k| format!("{}: ", k.name));
+        centre(buf, y, &format!(" {belongs}{look} "), panel_style());
         centre(buf, y + 1, &format!(" {what} "), panel_style());
         let name = courses()[self.course].0;
         let best = |kind: Kind| self.save.best(kind, name).map(|b| format!("{} {}", fmt_time(b.time), b.racer));
@@ -880,8 +972,153 @@ impl Game {
         // the course's shape, top right
         let (mw, mh) = ((w / 5).clamp(12, 34), (h / 4).clamp(5, 14));
         let marks = [(self.race.track.pts[0].0, self.race.track.pts[0].1, (255, 210, 80), '●')];
-        render::minimap(buf, Rect::new(w.saturating_sub(mw + 2), (h as f32 * 0.22) as u16, mw, mh), &self.race.track, &marks);
+        render::minimap(buf, Rect::new(w.saturating_sub(mw + 2), (h as f32 * 0.22) as u16, mw, mh), &self.race.track.pts, &marks);
         self.draw_net_status(buf, area, 1);
+    }
+
+    fn draw_cup_canvas(&self, cv: &mut Canvas, big: i32) {
+        dim(cv);
+        let cy = cv.h as i32 / 9;
+        big_text(cv, "CHOOSE YOUR CUP", cy, big, (250, 210, 70));
+        let name = CUPS.get(self.cup_pick).map_or("SINGLE RACE".to_string(), |c| c.name.to_uppercase());
+        let y = cup_name_y(cv.h as i32, big);
+        big_text(cv, &name, y, big, (240, 244, 255));
+        if let Some(place) = self.trophy() {
+            let half = big_width(&name, big) / 2;
+            trophy(cv, cv.w as i32 / 2 - half - 9 * big, y - 4 * big, big, place);
+        }
+    }
+
+    /// The best place in the cup on show against these rivals.
+    fn trophy(&self) -> Option<u8> {
+        self.save.cup_place(CUPS.get(self.cup_pick)?.name, DIFFICULTY[self.level].0)
+    }
+
+    fn draw_cup_hud(&self, buf: &mut Buffer, area: Rect) {
+        let (w, h) = (area.width, area.height);
+        let centre = |buf: &mut Buffer, y: u16, text: &str, style: Style| put_text(buf, w.saturating_sub(text.chars().count() as u16) / 2, y, text, style);
+        let y = course_lines(h as i32).max(0) as u16;
+        let single = [courses()[self.single].0];
+        let (about, list): (&str, &[&str]) = CUPS.get(self.cup_pick).map_or(("Any course you like, one race.", &single), |c| (c.about, c.courses));
+        // a map of each course, side by side
+        let big = (w as i32 / 70).clamp(1, 4);
+        let top = (cup_name_y(h as i32 * 2, big) / 2 + 2 * big + 1) as u16;
+        let col = (w / list.len() as u16).min(44);
+        let (room, mw) = (y.saturating_sub(top + 2), col.saturating_sub(3).min(36));
+        let mh = room.min(mw / 2);
+        let (x0, y0) = ((w - col * list.len() as u16) / 2, top + (room - mh) / 2);
+        for (i, name) in list.iter().enumerate() {
+            let x = x0 + col * i as u16;
+            let pts = &crate::course::outlines()[cup::course_index(name)];
+            render::minimap(buf, Rect::new(x + (col - mw) / 2, y0, mw, mh), pts, &[(pts[0].0, pts[0].1, (255, 210, 80), '●')]);
+            let label = if list.len() > 1 { format!("{} {name}", i + 1) } else { name.to_string() };
+            put_text(buf, x + col.saturating_sub(label.chars().count() as u16) / 2, y0 + mh, &label, panel_style());
+        }
+        centre(buf, y, &format!(" {about} "), panel_style());
+        if self.cup_pick < CUPS.len() {
+            let won = match self.trophy() {
+                Some(1) => " You hold this cup! ".to_string(),
+                Some(p) => format!(" Your best here: {} ", ordinal(p).to_lowercase()),
+                None => format!(" {} races, points in each. Most points wins. ", list.len()),
+            };
+            centre(buf, y + 1, &won, accent_style());
+        }
+        let dots: String = (0..=CUPS.len()).map(|k| if k == self.cup_pick { "● " } else { "○ " }).collect();
+        centre(buf, y + 3, &format!("<  {dots} >"), accent_style());
+        centre(buf, y + 4, &format!("Rivals:  {}  (Up/Down)", DIFFICULTY[self.level].0), panel_style());
+        let go = if self.cup_pick < CUPS.len() { "Enter: race" } else { "Enter: choose course" };
+        centre(buf, h.saturating_sub(1), &format!("Left/Right: cup    {go}    Esc: back    F1: help"), accent_style());
+    }
+
+    fn draw_standings_canvas(&self, cv: &mut Canvas, big: i32) {
+        dim(cv);
+        let Some(run) = &self.run else { return };
+        let cy = cv.h as i32 / 9;
+        if !run.over() {
+            big_text(cv, &run.cup().name.to_uppercase(), cy, big, (250, 210, 70));
+            return;
+        }
+        let place = run.place_of(self.pick);
+        let text = match place {
+            1 => "YOU WIN THE CUP!".to_string(),
+            2 => "SILVER!".to_string(),
+            3 => "BRONZE!".to_string(),
+            p => format!("{} OVERALL", ordinal(p)),
+        };
+        big_text(cv, &text, cy, big, medal(place));
+        podium(cv, &run.standings(), self.t);
+        if place <= 3 {
+            let half = big_width(&text, big) / 2;
+            trophy(cv, cv.w as i32 / 2 - half - 9 * big, cy - 4 * big, big, place);
+            paper(cv, self.t);
+        }
+    }
+
+    fn draw_standings_hud(&self, buf: &mut Buffer, area: Rect) {
+        let Some(run) = &self.run else { return };
+        let mut lines = vec![if run.over() { run.cup().name.to_string() } else { format!("After race {} of {}", run.done, run.cup().courses.len()) }, String::new()];
+        for (p, i) in run.standings().into_iter().enumerate() {
+            let mark = if i == self.pick { "  <" } else { "   " };
+            lines.push(format!("{}  {:<9}{:>3}  +{:<2}{mark}", p + 1, ROSTER[i].name, run.points[i], run.gained[i]));
+        }
+        let (keys, x) = match run.next_course() {
+            Some(next) => {
+                lines.push(String::new());
+                lines.push(format!("Next: {}", courses()[next].0));
+                ("Enter: next race    Esc: leave the cup", None)
+            }
+            // beside the podium
+            None => ("Enter: the cups    Esc: title", Some((area.width as f32 * 0.62) as u16)),
+        };
+        let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+        let w = refs.iter().map(|l| l.chars().count()).max().unwrap_or(0) as u16 + 6;
+        let at = match x {
+            Some(x) => Rect::new(x.min(area.width.saturating_sub(w)), 0, w, area.height),
+            None => area,
+        };
+        draw_box(buf, at, &refs);
+        if run.over() {
+            let says = match run.place_of(self.pick) {
+                1 => "Santa: \"That's my cocoa mug. Give it back.\"",
+                2 | 3 => "Santa: \"Very shiny. Now who's sweeping up the snow?\"",
+                _ => "Santa: \"No cup? Good. The reindeer still need feeding.\"",
+            };
+            put_text(buf, area.width.saturating_sub(says.chars().count() as u16 + 2) / 2, area.height.saturating_sub(3), &format!(" {says} "), panel_style());
+        }
+        put_text(buf, area.width.saturating_sub(keys.len() as u16) / 2, area.height.saturating_sub(1), keys, accent_style());
+    }
+
+    /// A word of help for someone who has never finished a race: whatever
+    /// matters most just now, or nothing.
+    fn hint(&self, input: &Input) -> Option<&'static str> {
+        if self.save.best.iter().any(|b| b.kind == Kind::Race) || self.paused || self.help {
+            return None;
+        }
+        let r = &self.race;
+        let p = &r.racers[self.me()];
+        let pad = input.pad_name.is_some();
+        let pick = |on_pad, exact, latched| if pad { on_pad } else if input.exact { exact } else { latched };
+        if r.counting_down() {
+            return Some(pick("Rocket start: press A just as the 1 appears", "Rocket start: hold Up just as the 1 appears", "Rocket start: press Up just as the 1 appears"));
+        }
+        let c = &self.coach;
+        if p.finished.is_some() || r.time() < 0.8 {
+            None
+        } else if c.idle > 1.0 && !p.last.gas {
+            Some(pick("Hold A to go", "Hold Up to go", "Press Up to go"))
+        } else if c.powder > 0.7 {
+            Some("Deep snow is slow: steer back onto the road")
+        } else if r.santa.active && r.santa.visits <= 1 {
+            Some("Santa is after whoever is in the lead")
+        } else if p.item.is_some() && p.roulette <= 0.0 && !c.used_item {
+            Some(pick("Press X to use your item", "Press X or E to use your item", "Press X or E to use your item"))
+        } else if !c.drifted && (10.0..22.0).contains(&r.time()) {
+            Some(pick("In a bend: hold the right shoulder to drift, let go to boost", "In a bend: hold Space to drift, let go to boost", "In a bend: Space to drift, Space again to boost"))
+        } else if !c.got_item && (22.0..34.0).contains(&r.time()) {
+            Some("Drive through the presents on the road for an item")
+        } else {
+            None
+        }
     }
 
     fn draw_story(&self, buf: &mut Buffer, area: Rect) {
@@ -924,7 +1161,7 @@ impl Game {
             }
         }
         self.draw_net_status(buf, area, 1);
-        let keys = if self.guesting() { "Left/Right: choose    the host starts the race    Esc: back" } else { "Left/Right: choose    Enter: course    Esc: back    F1: help" };
+        let keys = if self.guesting() { "Left/Right: choose    the host starts the race    Esc: back" } else { "Left/Right: choose    Enter: go on    Esc: back    F1: help" };
         put_text(buf, area.width.saturating_sub(keys.len() as u16) / 2, area.height.saturating_sub(3), keys, accent_style());
         let pos = format!("{} of {}", self.pick + 1, ROSTER.len());
         put_text(buf, area.width.saturating_sub(pos.len() as u16) / 2, area.height.saturating_sub(4), &pos, panel_style());
@@ -1011,6 +1248,15 @@ impl Game {
             let best = Some(*t) == r.best_lap(me);
             put_text(buf, 1, 2 + i as u16, &format!(" {} {} ", i + 1, fmt_time(*t)), if best { accent_style() } else { panel_style() });
         }
+        if let Some(run) = &self.run {
+            put_text(buf, 1, 5, &format!(" {} {}/{} ", run.cup().short, run.done + 1, run.cup().courses.len()), accent_style());
+        }
+        if let Some(h) = self.hint(input) {
+            let h = format!(" {h} ");
+            // in the countdown along the bottom, then under the item slot
+            let y = if r.counting_down() { area.height.saturating_sub(1) } else { (item_box_px(area.height as usize * 2) / 2) as u16 + 3 };
+            put_text(buf, area.width.saturating_sub(h.chars().count() as u16) / 2, y, &h, accent_style());
+        }
         // standings, down the left
         let y0 = 6;
         if area.height > y0 + 8 {
@@ -1062,11 +1308,11 @@ impl Game {
                     marks.push((rc.kart.x, rc.kart.y, ROSTER[rc.who].colour(), '•'));
                 }
             }
-            render::minimap(buf, Rect::new(area.width - mw - 1, 0, mw, mh), &r.track, &marks);
+            render::minimap(buf, Rect::new(area.width - mw - 1, 0, mw, mh), &r.track.pts, &marks);
             put_text(buf, area.width - mw - 1, mh, &format!("{:^w$}", r.track.name, w = mw as usize), panel_style());
         }
         if self.paused {
-            draw_box(buf, area, &["PAUSED", "", "Enter/P  resume", "R        restart", "Esc      quit to title", "F1 or H  help"]);
+            draw_box(buf, area, &["PAUSED", "", "Enter/P  resume", "R        restart", if self.run.is_some() { "Esc      leave the cup" } else { "Esc      quit to title" }, "F1 or H  help"]);
         }
         if let Some(total) = p.finished {
             if r.time() - total > 1.5 {
@@ -1076,7 +1322,8 @@ impl Game {
                     let rc = &r.racers[i];
                     let time = rc.finished.map_or("racing...".to_string(), fmt_time);
                     let mark = if i == me { "  <" } else { "" };
-                    lines.push(format!("{place}  {:<9}{time}{mark}", ROSTER[rc.who].name));
+                    let points = if self.run.is_some() { format!("  +{:<2}", cup::points_for(place)) } else { String::new() };
+                    lines.push(format!("{place}  {:<9}{time:<9}{points}{mark}", ROSTER[rc.who].name));
                 }
                 lines.push(String::new());
                 for (i, t) in p.lap_times.iter().enumerate() {
@@ -1100,7 +1347,7 @@ impl Game {
                 });
                 lines.push(santa_says(p.place, p.caught).to_string());
                 lines.push(String::new());
-                lines.push("Enter: next course    R: race again    Esc: title".into());
+                lines.push(if self.run.is_some() { "Enter: cup standings    Esc: leave the cup" } else { "Enter: next course    R: race again    Esc: title" }.into());
                 let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
                 draw_box(buf, area, &refs);
             }
@@ -1278,6 +1525,85 @@ fn course_lines(rows: i32) -> i32 {
     (rows * 4 / 5).min(rows - 6)
 }
 
+/// The middle of the cup's name on the cup page, in pixels: under the
+/// heading.
+fn cup_name_y(h: i32, big: i32) -> i32 {
+    h / 9 + 9 * big + 2
+}
+
+/// The colour of a place in a cup.
+fn medal(place: u8) -> Rgb {
+    match place {
+        1 => (255, 210, 70),
+        2 => (210, 220, 236),
+        3 => (226, 150, 90),
+        _ => (120, 130, 170),
+    }
+}
+
+/// A little trophy in the medal's colour, seven pixels by eight.
+fn trophy(cv: &mut Canvas, x0: i32, y0: i32, s: i32, place: u8) {
+    let art = ["#######", "#.OOO.#", "#.OOO.#", ".#OOO#.", "..OOO..", "...O...", "..OOO..", ".OOOOO."];
+    let c = medal(place);
+    for (y, row) in art.iter().enumerate() {
+        for (x, ch) in row.bytes().enumerate() {
+            let col = match ch {
+                b'#' => render::mix(c, (0, 0, 0), 0.25),
+                b'O' if x < 3 => render::mix(c, (255, 255, 255), 0.4),
+                b'O' => c,
+                _ => continue,
+            };
+            for py in 0..s {
+                for px in 0..s {
+                    cv.put(x0 + x as i32 * s + px, y0 + y as i32 * s + py, col);
+                }
+            }
+        }
+    }
+}
+
+/// The cup's first three on snow blocks, turning slowly.
+fn podium(cv: &mut Canvas, order: &[usize], t: f32) {
+    let (w, h) = (cv.w as f32, cv.h as f32);
+    let s = (w * 0.6 / 82.0).min(h / 62.0).max(0.4);
+    let (half, foot) = (13.0 * s, h * 0.84);
+    // second and third first, so the winner stands in front
+    for (place, side, tall) in [(2u8, -1.0, 9.0), (3, 1.0, 5.0), (1, 0.0, 14.0)] {
+        let Some(&who) = order.get(place as usize - 1) else { continue };
+        let x = w * 0.31 + side * half * 2.0;
+        let top = foot - tall * s;
+        for y in top as i32..foot as i32 {
+            for px in (x - half) as i32..(x + half) as i32 {
+                let c = if (y as f32) < top + 2.0 { (246, 250, 255) } else { render::mix((206, 216, 240), (150, 164, 206), (y as f32 - top) / (tall * s)) };
+                cv.put(px, y, c);
+            }
+        }
+        let n = place.to_string();
+        let ns = (s.round() as i32).max(1);
+        if tall * s >= (8 * ns + 2) as f32 {
+            big_text_at(cv, &n, x as i32 - big_width(&n, ns) / 2, top as i32 + 2 + ns, ns, medal(place));
+        }
+        let (frame, rise) = render::frame_of(ROSTER[who].ride, t * 18.0 + place as f32 * 5.0);
+        let pose = Pose { sx: x, sy: top + s - rise * s, px: s * 0.85, yaw: t * 0.9 + place as f32, pitch: 0.28, roll: 0.0, nose: 0.0, fog: 0.0, haze: (0, 0, 0) };
+        showcase()[who][frame].draw(cv, &pose);
+    }
+}
+
+/// Coloured paper drifting down over the podium.
+fn paper(cv: &mut Canvas, t: f32) {
+    const COLS: [Rgb; 5] = [(230, 50, 70), (250, 210, 70), (60, 200, 110), (90, 150, 255), (250, 250, 250)];
+    let (w, h) = (cv.w as f32, cv.h as f32);
+    for k in 0..cv.w / 2 {
+        let r = |m: f32| (k as f32 * m).sin().abs() * 97.0 % 1.0;
+        let y = (r(12.9) + t * (0.12 + 0.1 * r(7.7))) % 1.0 * h;
+        let x = r(3.1) * w + (t * 2.0 + k as f32).sin() * 2.0;
+        // each scrap starts from above, so they come down like a curtain
+        if y < t * h * 0.4 {
+            cv.put(x as i32, y as i32, COLS[k % 5]);
+        }
+    }
+}
+
 fn item_box_px(canvas_h: usize) -> i32 {
     ((canvas_h as f32) * 0.13).clamp(10.0, 40.0) as i32
 }
@@ -1354,8 +1680,8 @@ fn draw_box(buf: &mut Buffer, area: Rect, lines: &[&str]) {
     let lines = if lines.len() + 2 > area.height as usize { &tight[..] } else { lines };
     let w = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as u16 + 6;
     let h = lines.len() as u16 + 2;
-    let x0 = area.width.saturating_sub(w) / 2;
-    let y0 = area.height.saturating_sub(h) / 2;
+    let x0 = area.x + area.width.saturating_sub(w) / 2;
+    let y0 = area.y + area.height.saturating_sub(h) / 2;
     for y in 0..h {
         put_text(buf, x0, y0 + y, &" ".repeat(w as usize), panel_style());
     }
@@ -1518,6 +1844,13 @@ mod tests {
         assert!(screen_text(&g, &input).contains("Sprocket"));
         input.cmds.push(Cmd::Confirm);
         g.tick(&mut input);
+        assert_eq!(g.phase, Phase::Cup, "then the cups");
+        assert!(screen_text(&g, &input).contains("Thin Ice"));
+        // left of the first cup is the single race
+        input.cmds.extend([Cmd::Left]);
+        g.tick(&mut input);
+        input.cmds.push(Cmd::Confirm);
+        g.tick(&mut input);
         assert_eq!(g.phase, Phase::Course, "then the course");
         let text = screen_text(&g, &input);
         assert!(text.contains("The one to learn on"), "{text}");
@@ -1602,5 +1935,73 @@ mod tests {
         // the records outlive a change of screen, and show on the course page
         g.switch(Phase::Course, 0, &mut Input::new(true));
         assert!(screen_text(&g, &Input::new(true)).contains("Best lap 0:48.00 Bob"));
+    }
+
+    fn race_to_the_end(g: &mut Game) {
+        while !g.player_done() && g.race.clock < 500.0 {
+            g.run_auto(DT);
+        }
+        g.run_auto(2.0);
+    }
+
+    #[test]
+    fn a_cup_runs_through_its_races_to_the_podium() {
+        let mut input = Input::new(true);
+        let press = |g: &mut Game, input: &mut Input, c: Cmd| {
+            input.cmds.push(c);
+            g.tick(input);
+        };
+        let mut g = Game::new(Phase::Select, 7, 0, 1);
+        press(&mut g, &mut input, Cmd::Confirm);
+        press(&mut g, &mut input, Cmd::Right);
+        assert_eq!((g.phase, g.cup_pick), (Phase::Cup, 1));
+        press(&mut g, &mut input, Cmd::Confirm);
+        for (i, name) in CUPS[1].courses.iter().enumerate() {
+            assert_eq!((g.phase, g.race.track.name), (Phase::Race, *name));
+            assert!(screen_text(&g, &input).contains(&format!("SUGAR CUP {}/3", i + 1)));
+            assert_eq!(g.save.course, "The Birch Wood", "the single race's course is kept");
+            race_to_the_end(&mut g);
+            let text = screen_text_at(&g, &input, 80, 24);
+            assert!(text.contains("Enter: cup standings") && text.contains("+10"), "{text}");
+            press(&mut g, &mut input, Cmd::Restart);
+            assert!(g.player_done(), "a cup race can't be run again once it is over");
+            press(&mut g, &mut input, Cmd::Confirm);
+            assert_eq!(g.phase, Phase::Standings);
+            let text = screen_text_at(&g, &input, 80, 24);
+            match CUPS[1].courses.get(i + 1) {
+                Some(next) => assert!(text.contains(&format!("Next: {next}")), "{text}"),
+                None => assert!(text.contains("The Sugar Cup") && text.contains("Santa:"), "{text}"),
+            }
+            if i < 2 {
+                press(&mut g, &mut input, Cmd::Confirm);
+            }
+        }
+        let run = g.run.clone().unwrap();
+        assert_eq!(run.points.iter().sum::<u32>(), 3 * cup::POINTS.iter().sum::<u32>());
+        let place = run.place_of(0);
+        assert_eq!(g.save.cup_place("The Sugar Cup", "Normal"), Some(place));
+        press(&mut g, &mut input, Cmd::Confirm);
+        assert_eq!((g.phase, g.cup_pick, g.run.is_none()), (Phase::Cup, 1, true));
+        // leaving a cup half way leaves nothing behind
+        press(&mut g, &mut input, Cmd::Confirm);
+        press(&mut g, &mut input, Cmd::Back);
+        press(&mut g, &mut input, Cmd::Back);
+        assert_eq!((g.phase, g.run.is_none()), (Phase::Title, true));
+    }
+
+    #[test]
+    fn hints_are_for_those_who_have_never_finished_a_race() {
+        let input = Input::new(true);
+        let mut g = Game::new(Phase::Race, 0, 0, 1);
+        assert!(screen_text_at(&g, &input, 80, 24).contains("Rocket start"));
+        for _ in 0..(6.0 / DT) as usize {
+            g.step_race(Controls::default());
+        }
+        assert_eq!(g.hint(&input), Some("Hold Up to go"));
+        g.coach.idle = 0.0;
+        g.coach.powder = 1.0;
+        assert!(g.hint(&input).unwrap().contains("Deep snow"));
+        g.save.record(Kind::Race, "Eggnogg", 140.0, "Bob");
+        assert_eq!(g.hint(&input), None);
     }
 }

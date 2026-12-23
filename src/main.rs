@@ -3,6 +3,7 @@ mod auto;
 mod birds;
 mod carols;
 mod course;
+mod cup;
 mod crowd;
 mod folklore;
 mod game;
@@ -91,6 +92,9 @@ fn main() -> io::Result<()> {
         let mut g = Game::new(start, course, pick, 1);
         if args.iter().any(|a| a == "--courses") {
             g.phase = Phase::Course;
+        }
+        if args.iter().any(|a| a == "--cups") {
+            g.phase = Phase::Cup;
         }
         if args.iter().any(|a| a == "--select") {
             g.phase = Phase::Select;

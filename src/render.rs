@@ -1709,14 +1709,14 @@ pub fn big_text_at(cv: &mut Canvas, text: &str, x0: i32, y0: i32, scale: i32, fi
 }
 
 /// Minimap in Braille: the course in pale blue and a marker per racer.
-pub fn minimap(buf: &mut Buffer, area: Rect, track: &Track, marks: &[(f32, f32, Rgb, char)]) {
+pub fn minimap(buf: &mut Buffer, area: Rect, pts: &[(f32, f32)], marks: &[(f32, f32, Rgb, char)]) {
     let (cols, rows) = (area.width as usize, area.height as usize);
     if cols < 4 || rows < 2 {
         return;
     }
     let (dw, dh) = (cols * 2, rows * 4);
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for &(x, y) in &track.pts {
+    for &(x, y) in pts {
         x0 = x0.min(x);
         y0 = y0.min(y);
         x1 = x1.max(x);
@@ -1728,7 +1728,7 @@ pub fn minimap(buf: &mut Buffer, area: Rect, track: &Track, marks: &[(f32, f32, 
     let oy = (dh as f32 - (y1 - y0) * k) / 2.0;
     let to_dot = |x: f32, y: f32| ((((x - x0) * k + ox).max(0.0)) as usize, (((y - y0) * k + oy).max(0.0)) as usize);
     let mut bits = vec![0u8; cols * rows];
-    for &(x, y) in track.pts.iter().step_by(3) {
+    for &(x, y) in pts.iter().step_by(3) {
         let (dx, dy) = to_dot(x, y);
         if dx < dw && dy < dh {
             const MAP: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];

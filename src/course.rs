@@ -117,6 +117,11 @@ pub fn parse(text: &str) -> Result<Course, String> {
 }
 
 impl Course {
+    /// The road's shape alone, for a map: far quicker than a whole track.
+    pub fn outline(&self) -> Vec<(f32, f32)> {
+        crate::track::resample(&self.points, 1.0)
+    }
+
     pub fn build(&self) -> Track {
         let f = &self.file;
         let x = |v: f64| v as f32;
@@ -144,6 +149,12 @@ impl Course {
 pub fn all() -> &'static [Course] {
     static ALL: OnceLock<Vec<Course>> = OnceLock::new();
     ALL.get_or_init(|| FILES.iter().map(|text| parse(text).unwrap_or_else(|e| panic!("bad course file: {e}"))).collect())
+}
+
+/// Every course's shape, for the maps on the cup page.
+pub fn outlines() -> &'static [Vec<(f32, f32)>] {
+    static ALL: OnceLock<Vec<Vec<(f32, f32)>>> = OnceLock::new();
+    ALL.get_or_init(|| all().iter().map(Course::outline).collect())
 }
 
 /// The course called `name`.

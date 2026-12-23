@@ -5,7 +5,8 @@
 //!
 //! One plain-text file, `save`, of `key=value` lines: the last racer, course
 //! and rivals, sound and music, and per course the best lap and best race
-//! (`lap Frozen Lake=43.21 Bob`). Lines that make no sense are skipped.
+//! (`lap Frozen Lake=43.21 Bob`), and per cup the best place
+//! (`cup Normal The Ice Cup=1`). Lines that make no sense are skipped.
 
 use std::path::PathBuf;
 
@@ -61,11 +62,13 @@ pub struct Save {
     pub sound: bool,
     pub music: bool,
     pub best: Vec<Best>,
+    /// The best place in each cup, by its rivals: (cup, rivals, place).
+    pub cups: Vec<(String, String, u8)>,
 }
 
 impl Default for Save {
     fn default() -> Self {
-        Save { racer: String::new(), course: String::new(), rivals: String::new(), sound: true, music: true, best: Vec::new() }
+        Save { racer: String::new(), course: String::new(), rivals: String::new(), sound: true, music: true, best: Vec::new(), cups: Vec::new() }
     }
 }
 
@@ -96,6 +99,14 @@ impl Save {
                 "music" => s.music = value != "off",
                 _ => {
                     let Some((kind, course)) = key.split_once(' ') else { continue };
+                    if kind == "cup" {
+                        if let (Some((rivals, cup)), Ok(place)) = (course.split_once(' '), value.parse::<u8>()) {
+                            if place > 0 {
+                                s.cup_done(cup, rivals, place);
+                            }
+                        }
+                        continue;
+                    }
                     let kind = match kind {
                         "lap" => Kind::Lap,
                         "race" => Kind::Race,
@@ -117,7 +128,22 @@ impl Save {
             let kind = if b.kind == Kind::Lap { "lap" } else { "race" };
             t += &format!("{kind} {}={:.3} {}\n", b.course, b.time, b.racer);
         }
+        for (cup, rivals, place) in &self.cups {
+            t += &format!("cup {rivals} {cup}={place}\n");
+        }
         t
+    }
+
+    pub fn cup_place(&self, cup: &str, rivals: &str) -> Option<u8> {
+        self.cups.iter().find(|c| c.0 == cup && c.1 == rivals).map(|c| c.2)
+    }
+
+    /// Keep a place in a cup if it is the best yet.
+    pub fn cup_done(&mut self, cup: &str, rivals: &str, place: u8) {
+        match self.cups.iter_mut().find(|c| c.0 == cup && c.1 == rivals) {
+            Some(c) => c.2 = c.2.min(place),
+            None => self.cups.push((cup.into(), rivals.into(), place)),
+        }
     }
 
     pub fn best(&self, kind: Kind, course: &str) -> Option<&Best> {
@@ -162,6 +188,10 @@ mod tests {
         let mut s = Save { racer: "Befana".into(), course: "The Night Market".into(), rivals: "Hard".into(), music: false, ..Save::default() };
         s.record(Kind::Lap, "The Night Market", 43.25, "Befana");
         s.record(Kind::Race, "The Night Market", 133.5, "Befana");
+        s.cup_done("The Ice Cup", "Hard", 3);
+        s.cup_done("The Ice Cup", "Hard", 2);
+        s.cup_done("The Ice Cup", "Hard", 5);
+        assert_eq!((s.cup_place("The Ice Cup", "Hard"), s.cup_place("The Ice Cup", "Easy")), (Some(2), None));
         assert_eq!(Save::parse(&s.format()), s);
         let odd = format!("{}\nlap Eggnogg=NaN Bob\nlap Eggnogg=-3 Bob\nlap\n===\nrace Eggnogg=\n", s.format());
         assert_eq!(Save::parse(&odd), s);

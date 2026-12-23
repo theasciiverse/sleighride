@@ -133,6 +133,20 @@ Playable (2026-10-05): two courses, six racers, items, Santa.
   view tips with the road ahead (a horizon shear) so climbs and crests read;
   racers tilt with the slope and in flight
 - Everyone is a voxel model drawn at its true angle every frame
+- Cups (2026-12-23, David: "a grouping of tracks like in Mario Kart", three
+  or four each; `cup.rs`): The Ice Cup (Frozen Lake, Thin Ice, The Fjord,
+  The Glacier), The Sugar Cup (Eggnogg, Candy Cane Forest, Gingerbread
+  Village), The Homeward Cup (The Birch Wood, The Night Market, The
+  Workshop). After the racer page comes the cup page (`Phase::Cup`), whose
+  last choice is a single race, which leads to the course page. Points 10 8 6
+  5 4 3 2 1, the latest race breaking ties; standings between races, a podium
+  and Santa's verdict after the last (`Phase::Standings`). The best place per
+  cup and rivals setting is saved and shown as a trophy. A cup race can be
+  restarted until it is finished, not after. A new course must go in exactly
+  one cup (tested). Network races are single races
+- First-race hints (2026-12-23, `Game::hint`): one line at a time (rocket
+  start, gas, deep snow, item, drift, Santa) until the player has finished
+  one race, then never again
 - Records and settings (2026-12-23, `save.rs`): best lap and best race per
   course with who set them, on the course page and the results card, "LAP
   RECORD!" when one falls; the last racer, course, rivals, sound and music
@@ -209,6 +223,7 @@ Playable (2026-10-05): two courses, six racers, items, Santa.
 | `src/model.rs` | Voxel models built in code (sleigh, reindeer, snowmobile, toboggan, skis, plough with Santa, present), drawn with a depth buffer, lit from the camera side, outlined |
 | `src/render.rs` | Mode 7 ground and sky per course theme, everything in the world sorted far to near, sparks, mistletoe, hearts, tinsel, 3x5 pixel font, Braille minimap |
 | `src/game.rs` | Splash/title, HUD (item slot, place, standings, Santa bar), particles, results |
+| `src/cup.rs` | The cups: their courses, points, standings |
 | `src/save.rs` | Records and settings in the state folder |
 | `src/input.rs` | Keyboard and gamepad |
 

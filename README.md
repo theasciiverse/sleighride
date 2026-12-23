@@ -14,6 +14,16 @@ your sparks burn aurora, fly off the kickers, and mind the penguins. From lap
 two Santa comes after the leader in the snowplough, and he is not happy.
 Can you win without getting caught?
 
+## The cups
+
+- **The Ice Cup**: Frozen Lake, Thin Ice, The Fjord, The Glacier
+- **The Sugar Cup**: Eggnogg, Candy Cane Forest, Gingerbread Village
+- **The Homeward Cup**: The Birch Wood, The Night Market, The Workshop
+
+Everyone scores in every race (10, 8, 6, 5, 4, 3, 2, 1); the most points
+after the last one wins the cup, and Santa's opinion of it. Or pick any
+course for a single race.
+
 ## Play
 
 With [av](https://asciiverse.sh), the Asciiverse client:
@@ -60,7 +70,7 @@ overrides the calendar. Every carol is a public-domain melody arranged for
 the game (`asciiverse/carols/SOURCES.md`).
 
 The best lap and best race on each course are kept, with who set them, and
-shown on the course page. They live with your last racer, course, rivals and
+shown on the course page, and so is your best place in each cup. They live with your last racer, course, rivals and
 sound settings in `~/.local/state/sleighride/save` (macOS:
 `~/Library/Application Support/sleighride`, Windows:
 `%LocalAppData%\sleighride`); `SLEIGHRIDE_STATE` names another folder.

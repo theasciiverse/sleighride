@@ -422,7 +422,7 @@ fn catmull(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), p3: (f32, f32), t: f3
 }
 
 /// Closed Catmull-Rom spline through `ctrl`, resampled every `step` units.
-fn resample(ctrl: &[(f32, f32)], step: f32) -> Vec<(f32, f32)> {
+pub fn resample(ctrl: &[(f32, f32)], step: f32) -> Vec<(f32, f32)> {
     let n = ctrl.len();
     let mut dense = Vec::new();
     for i in 0..n {
