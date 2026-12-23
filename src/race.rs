@@ -68,6 +68,8 @@ const EASE_OFF: f32 = 12.0;
 const FOLLOW: f32 = 3.0;
 /// How often a rival sees him coming and gets out of the way.
 const RIVAL_NERVE: f32 = 0.35;
+/// A rival who hasn't moved in this long is stuck.
+const WEDGED: f32 = 4.0;
 const MISTLETOE_TIME: f32 = 8.0;
 const KISS_R: f32 = 5.0;
 /// How long a clip round the ear shows: the swing, then the stars.
@@ -133,6 +135,8 @@ pub struct Racer {
     pub caught: u8,
     /// Times he went for them and missed.
     pub dodged: u8,
+    /// Where they last got anywhere, and how long ago (seconds).
+    held: (f32, f32, f32),
     /// A clip round the ear just landed: the mitten, then dizzy stars.
     pub clipped: f32,
 }
@@ -367,6 +371,7 @@ impl Race {
                 smooched: 0.0,
                 caught: 0,
                 dodged: 0,
+                held: (x, y, 0.0),
                 clipped: 0.0,
             });
         }
@@ -525,7 +530,44 @@ impl Race {
         self.fly_shots();
         self.spring_traps();
         self.santa_step();
+        self.keep_in();
         self.place();
+    }
+
+    /// Nobody gets stuck, or ends up behind the snowbanks. Driving stops at them, but a
+    /// shove (a bump, Santa, the wind) moves a racer without asking, and
+    /// past the bank there is no way back.
+    fn keep_in(&mut self) {
+        for r in &mut self.racers {
+            let k = &mut r.kart;
+            // a rival wedged in a corner is put back on the road
+            if (k.x - r.held.0).hypot(k.y - r.held.1) > 6.0 {
+                r.held = (k.x, k.y, 0.0);
+            }
+            r.held.2 += DT;
+            if r.ai.is_some() && r.held.2 > WEDGED {
+                log::info!("{} was stuck at ({:.0},{:.0})", ROSTER[r.who].name, k.x, k.y);
+                (k.x, k.y) = self.track.pts[r.idx];
+                k.heading = self.track.heading_at(r.idx);
+                k.travel = k.heading;
+                k.speed = 0.0;
+                k.settle(&self.track);
+                r.held = (k.x, k.y, 0.0);
+            }
+            if self.track.surface(k.x, k.y) != Surface::Bank {
+                continue;
+            }
+            // by the road they were last on, just inside the bank
+            let (cx, cy) = self.track.pts[r.idx];
+            let (dx, dy) = (k.x - cx, k.y - cy);
+            let d = dx.hypot(dy).max(1e-3);
+            let mut keep = (self.track.bank_from() - 1.0).min(d);
+            while keep > 0.0 && self.track.surface(cx + dx / d * keep, cy + dy / d * keep) == Surface::Bank {
+                keep -= 1.0;
+            }
+            k.x = cx + dx / d * keep.max(0.0);
+            k.y = cy + dy / d * keep.max(0.0);
+        }
     }
 
     fn weather_step(&mut self) {
@@ -1364,6 +1406,25 @@ mod tests {
         assert_eq!(host.clock, guest.clock);
         // sent sixty times a second: keep it to a few kilobytes
         assert!(bytes.len() < 6000, "snapshot is {} bytes", bytes.len());
+    }
+
+    #[test]
+    fn a_shove_past_the_snowbank_does_not_leave_you_there() {
+        for (name, make) in crate::track::courses() {
+            for side in [-1.0f32, 1.0] {
+                let mut r = Race::new(make(), Some(0), 1);
+                r.clock = COUNTDOWN + 1.0;
+                let p = r.player().unwrap();
+                let i = r.racers[p].idx;
+                let (tx, ty) = r.track.tangent(i);
+                let off = side * (r.track.bank_from() + 6.0);
+                r.racers[p].kart.x -= ty * off;
+                r.racers[p].kart.y += tx * off;
+                r.step(Controls::default());
+                let k = &r.racers[p].kart;
+                assert_ne!(r.track.surface(k.x, k.y), Surface::Bank, "{name} {side}");
+            }
+        }
     }
 
     /// Santa just behind the player, who leads down a clear road, taking aim.

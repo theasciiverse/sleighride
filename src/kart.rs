@@ -263,9 +263,11 @@ impl Kart {
         let n = track.len() as isize;
         if let Some(i) = track.idx(self.x, self.y) {
             // back along the road to a spot clear of holes; from a crevasse,
-            // back past its kicker, with room to get up to speed again
+            // back past its kicker, with room to get up to speed again (and
+            // from a hole with room to steer round it: at 10, rivals drove
+            // straight back in)
             let crevasse = why == Event::Crevasse;
-            let mut back = if crevasse { 100 } else { 10 };
+            let mut back = if crevasse { 100 } else { 25 };
             loop {
                 let j = ((i as isize - back) % n + n) % n;
                 let (px, py) = track.pts[j as usize];

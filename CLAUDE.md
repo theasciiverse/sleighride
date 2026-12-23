@@ -124,10 +124,16 @@ Playable (2026-10-05): two courses, six racers, items, Santa.
   against rivals he skips the warning.
   The light and the distance in the bottom bar are the only clues (David,
   2026-12-23: a big "DODGE!" was "a bit over the top"); no big text or horn.
-  Rivals dodge about a third of the time (`RIVAL_NERVE`). Without key
+  A rival sees him coming about a third of the time (`RIVAL_NERVE`); others can
+  still get away by luck. Without key
   releases a tapped key can't out-turn a bend, so there only the outside
   works; tested for held and tapped steering. `--shot ... 20l` / `20L`: Santa
   aiming / charging
+- Nobody gets stuck (2026-12-23, `Race::keep_in`): a shove (a bump, Santa, the
+  wind) could push a racer through the snowbank, where nothing brought them
+  back, so some races never ended (about 1 in 14 on Thin Ice). They are now
+  kept inside it, and a rival who hasn't moved for 4 s is put back on the
+  road. Checked over 300 races on every course
 - Known, not yet tuned: Pip wins too often on Candy Cane Forest (average
   place 2.6 over 160 races before dodging, 2.2 since; the by-hand balance
   test wants 2.9 or more, so it fails there). 40 races were too few to see it
@@ -440,7 +446,7 @@ David wants all of these (2026-10-06), roughly in this order:
         kicker, and home across the ice (`Relief::on_lake`, flat at the
         lake's level, no kerbs, poles every 45 units, `Surface::BlackIce`
         at 35% grip). Eight holes in the ice (`Relief::holes`), always
-        leaving a lane: drive in and it's SPLASH!, hauled out 10+ units
+        leaving a lane: drive in and it's SPLASH!, hauled out 25+ units
         back, all speed gone, 1.3 s shivering; rivals steer round them
       - [x] **Candy Cane Forest** (2026-10-06): lilac dusk (`CANDY`
         theme), a forest of giant striped candy canes in place of pines
